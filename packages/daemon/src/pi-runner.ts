@@ -1,0 +1,48 @@
+/**
+ * JSONL session events — the shape both the real vendored-pi runner (T3+) and the
+ * fake runner speak. One JSON object per line.
+ */
+export type SessionEvent =
+  | { type: "message_start"; role: "user" | "assistant" }
+  | { type: "message_delta"; role: "user" | "assistant"; text: string }
+  | { type: "message_end"; role: "user" | "assistant" }
+  | { type: "tool_call"; id: string; name: string; input: unknown }
+  | { type: "tool_result"; id: string; output: unknown }
+  | { type: "usage"; inputTokens: number; outputTokens: number }
+  | { type: "session_end"; reason: "completed" | "aborted" | "error"; error?: string };
+
+export interface SessionOptions {
+  /** The Stage's skill/system prompt. */
+  systemPrompt: string;
+  /** Injected upstream artifacts and gate answers, already rendered. */
+  userMessage: string;
+  /** Physical tool boundary: only these tool names are registered. */
+  allowedTools: string[];
+  /** Budget leash in tokens; the runner must respect it (T8 enforces hard). */
+  maxOutputTokens: number;
+}
+
+export interface SessionResult {
+  events: SessionEvent[];
+  finalText: string;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/**
+ * The seam under the daemon's HTTP surface. The fake runner replays scripted JSONL;
+ * the real vendored-pi runner arrives in T3 behind this same interface.
+ */
+export interface PiRunner {
+  runSession(options: SessionOptions): Promise<SessionResult>;
+}
+
+export function parseJsonl(raw: string): SessionEvent[] {
+  const events: SessionEvent[] = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    events.push(JSON.parse(trimmed) as SessionEvent);
+  }
+  return events;
+}
