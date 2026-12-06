@@ -473,11 +473,11 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
         const pending = store
           .listRuns()
           .filter((r) => r.status === "parked")
-          .flatMap((r) => {
-            const gate = store.getOpenAskGate(r.id);
-            if (!gate) return [];
-            return [
-              {
+          .flatMap((r) =>
+            store
+              .listAskGates(r.id)
+              .filter((g) => g.status === "open")
+              .map((gate) => ({
                 gateId: gate.id,
                 runId: r.id,
                 flowName: r.flowName,
@@ -485,9 +485,8 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
                 question: gate.question,
                 recommended: gate.recommended,
                 createdAt: gate.createdAt,
-              },
-            ];
-          });
+              })),
+          );
         sendJson(res, 200, { pending });
       },
     },

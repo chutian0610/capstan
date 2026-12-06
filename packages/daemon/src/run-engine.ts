@@ -142,12 +142,20 @@ export class RunEngine {
     const gatedStage =
       store.listStageRuns(runId).find((s) => s.stageIndex === gate.stageIndex && s.status === "parked") ??
       store.listStageRuns(runId).find((s) => s.stageIndex === gate.stageIndex);
-    const parkedFile = store.listRunFiles(runId).find((f) => f.status === "parked");
+    const parkedFile =
+      store.listRunFiles(runId).find((f) => f.status === "awaiting-ask") ??
+      store.listRunFiles(runId).find((f) => f.status === "parked");
     if (decision === "reject") {
       if (parkedFile) {
-        // Reject settles this file; the batch continues with the rest.
+        // Reject settles this file; if other files still wait, keep the park
+        // (single-file runs fall through to the terminal rejected state).
         store.setRunFileStatus(runId, parkedFile.path, "rejected", note ?? "ask gate rejected");
         if (gatedStage) store.setStageRunStatus(gatedStage.id, "failed", { lastGateReason: "ask gate rejected" });
+        const stillWaiting = store.listRunFiles(runId).filter((f) => f.status === "awaiting-ask").length;
+        if (stillWaiting > 0) {
+          store.setParkedReason(runId, `${stillWaiting} file(s) awaiting ask answers`, "ask");
+          return; // stay parked for the next answer
+        }
         store.setRunStatus(runId, "queued");
         store.setParkedReason(runId, null);
         void this.pump();
@@ -165,6 +173,12 @@ export class RunEngine {
     }
     if (parkedFile) {
       store.setRunFileStatus(runId, parkedFile.path, "parked-approved", note ?? undefined);
+      const stillWaiting = store.listRunFiles(runId).filter((f) => f.status === "awaiting-ask").length;
+      if (stillWaiting > 0) {
+        // More answers pending: stay parked, keep collecting (user story 24).
+        store.setParkedReason(runId, `${stillWaiting} file(s) awaiting ask answers`, "ask");
+        return;
+      }
     }
     store.setRunStatus(runId, "queued");
     store.setParkedReason(runId, null);
@@ -223,6 +237,18 @@ export class RunEngine {
       }
       const prior = store.listRunFiles(runId).find((f) => f.path === file);
       if (prior && terminal.has(prior.status)) continue; // resume: skip settled files
+      if (prior?.status === "awaiting-ask") continue; // waiting at its gate; answers drive it
+      if (prior?.status === "parked-approved") {
+        // Approved mid-chain: run the REMAINING stages only (skip completed).
+        const chainOutcome = await this.executeFileChain(runId, flow, file, root);
+        if (chainOutcome === "committed") {
+          store.setRunFileStatus(runId, file, "committed");
+          this.archiveSource(root, file);
+        } else {
+          store.setRunFileStatus(runId, file, chainOutcome, `post-approve ${chainOutcome}`);
+        }
+        continue;
+      }
       const fileOutcome = await this.executeFileChain(runId, flow, file, root);
       if (this.isCancelRequested(runId)) {
         store.setRunFileStatus(runId, file, fileOutcome === "committed" ? "committed" : "cancelled", "run cancelled");
@@ -236,13 +262,21 @@ export class RunEngine {
       } else if (fileOutcome === "rejected") {
         store.setRunFileStatus(runId, file, "rejected", "ask gate rejected");
       } else if (fileOutcome === "parked") {
-        store.setRunFileStatus(runId, file, "parked");
-        store.setRunStatus(runId, "parked");
-        return; // stop the batch here; the answer continues it
+        // T13 gate aggregation: hold this file at its ask gate and keep going;
+        // once every file reaches a gate or terminal state, park ONCE with the
+        // whole inbox of questions (user story 24).
+        store.setRunFileStatus(runId, file, "awaiting-ask");
       } else {
         store.setRunFileStatus(runId, file, "committed");
         this.archiveSource(root, file);
       }
+    }
+    // Park once if any files are waiting at ask gates.
+    const waiting = store.listRunFiles(runId).filter((f) => f.status === "awaiting-ask");
+    if (waiting.length > 0) {
+      store.setRunStatus(runId, "parked");
+      store.setParkedReason(runId, `${waiting.length} file(s) awaiting ask answers`, "ask");
+      return;
     }
     const states = store.listRunFiles(runId).map((f) => f.status);
     // parked-approved files finished their chain on resume; count them committed.
