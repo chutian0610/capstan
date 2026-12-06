@@ -2,10 +2,14 @@ import { artifactsGate, retryDecision, type ArtifactCandidate, type GateVerdict 
 import type { FlowDefinition, FlowStage } from "./flow.ts";
 import { commitGate, externalEditConflict, hashLocalFile, type CommitCandidate } from "./provenance.ts";
 import { gitCommitAll } from "./install.ts";
+import { dailyCapVerdict, dayKey, runBudgetVerdict, truncateForInjection, DEFAULT_BUDGET, type BudgetConfig } from "./budget.ts";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import type { PiRunner, SessionOptions } from "./pi-runner.ts";
 import type { Store } from "./store.ts";
+
+/** Thrown by startRun when the workflow's daily cap is reached (HTTP 429). */
+export class DailyCapReachedError extends Error {}
 
 export interface StartRunRequest {
   workspaceId: number;
@@ -21,6 +25,8 @@ export interface RunEngineOptions {
   workspaceRoot(workspaceId: number): string;
   /** Stage-level retry budget; beyond this the run parks (user story 34). */
   maxStageRetries?: number;
+  /** Leash settings (spec defaults 500k tokens / 10 runs per day). */
+  budget?: BudgetConfig;
 }
 
 /**
@@ -32,6 +38,7 @@ export interface RunEngineOptions {
 export class RunEngine {
   private readonly opts: RunEngineOptions;
   private readonly maxStageRetries: number;
+  private readonly budget: BudgetConfig;
   private pumping = false;
   /** Approved ask-gate notes awaiting injection into the next stage (T5). */
   private readonly approveNoteByRun = new Map<number, string>();
@@ -39,10 +46,19 @@ export class RunEngine {
   constructor(options: RunEngineOptions) {
     this.opts = options;
     this.maxStageRetries = options.maxStageRetries ?? 2;
+    this.budget = options.budget ?? DEFAULT_BUDGET;
   }
 
-  /** Create a queued run. Returns its id. */
+  /**
+   * Create a queued run. Manual triggers jump the FIFO queue (user story 11:
+   * a human is waiting); the daily cap is checked at trigger time for every
+   * trigger — jumping the queue does not skip the leash.
+   */
   startRun(request: StartRunRequest): number {
+    const day = dayKey(new Date());
+    if (dailyCapVerdict(this.opts.store.countRunsExecutedOn(request.flow.name, day), this.budget) === "capped") {
+      throw new DailyCapReachedError(`daily run cap reached for flow "${request.flow.name}" (resets tomorrow)`);
+    }
     const run = this.opts.store.createRun(
       request.workspaceId,
       request.flow.name,
@@ -50,6 +66,9 @@ export class RunEngine {
       request.trigger,
       request.inputs,
     );
+    if (request.trigger === "manual") {
+      this.opts.store.moveToQueueFront(run.id);
+    }
     void this.pump();
     return run.id;
   }
@@ -66,6 +85,11 @@ export class RunEngine {
     if (run.status !== "parked") throw new Error(`run ${runId} is not parked (status: ${run.status})`);
     store.incrementResumeCount(runId);
     store.setParkedReason(runId, null);
+    store.setParkedTier(runId, null);
+    // Fresh single-run budget handed out here (user story 33): tokens spent
+    // before this resume are prepaid — the leash measures from the baseline.
+    const fresh = store.getRun(runId)!;
+    store.setBudgetBaseline(runId, fresh.inputTokens + fresh.outputTokens);
     // Reset terminal fields; the pump treats queued as "start from first
     // non-completed stage".
     store.setRunStatus(runId, "queued");
@@ -299,6 +323,27 @@ export class RunEngine {
       const run = store.getRun(runId)!;
       store.addRunTokens(run.id, result.inputTokens, result.outputTokens);
 
+      // Leash check (user stories 29/31): overspent runs park for a human —
+      // auto-continuing a runaway burns money with no bound.
+      const after = store.getRun(runId)!;
+      const withinAllowance = after.inputTokens + after.outputTokens - after.budgetBaseline;
+      const allowanceVerdict = runBudgetVerdict(
+        { inputTokens: withinAllowance, outputTokens: 0 },
+        this.budget,
+      );
+      if (allowanceVerdict === "overspent") {
+        // The session itself succeeded — the stage is complete; the RUN is
+        // what parks (fresh budget on resume continues from the next stage).
+        const reason = `run token budget exceeded (${this.budget.runTokenBudget})`;
+        store.setStageRunStatus(stageRun.id, "completed", {
+          attempts,
+          outputTokens: result.outputTokens,
+          finishedAt: new Date().toISOString(),
+        });
+        store.setParkedReason(runId, reason, "run-budget");
+        return "parked";
+      }
+
       // Gate verdict (engine decides, not the model — spec §2).
       const verdict = stage.gate
         ? artifactsGate(result.artifacts as ArtifactCandidate[], parseArtifactsGate(stage.gate))
@@ -445,8 +490,10 @@ function parseArtifactsGate(gate: unknown): Parameters<typeof artifactsGate>[1] 
 
 function renderUserMessage(inputs: Record<string, unknown>, approveNote?: string): string {
   const parts: string[] = [];
-  if (approveNote) parts.push(`Reviewer note (approved): ${approveNote}`);
-  if (Object.keys(inputs).length > 0) parts.push(`Inputs:\n${JSON.stringify(inputs, null, 2)}`);
+  if (approveNote) parts.push(`Reviewer note (approved): ${truncateForInjection(approveNote, 4000)}`);
+  if (Object.keys(inputs).length > 0) {
+    parts.push(`Inputs:\n${truncateForInjection(JSON.stringify(inputs, null, 2), 60_000)}`);
+  }
   return parts.join("\n\n");
 }
 

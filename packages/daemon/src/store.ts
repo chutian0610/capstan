@@ -38,6 +38,10 @@ export interface RunRow {
   resumeCount: number;
   /** Why the run parked (null unless parked). */
   parkedReason: string | null;
+  /** Which leash parked it: 'run-budget' | 'daily-cap' | null (T8). */
+  parkedTier: string | null;
+  /** Tokens spent before the current budget allowance began (resume resets it). */
+  budgetBaseline: number;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -147,6 +151,16 @@ const MIGRATIONS: string[] = [
     detail TEXT,
     UNIQUE (run_id, path)
   );
+  `,
+  // 0007 — budget leash bookkeeping (T8): park tiers + manual queue jumps.
+  `
+  ALTER TABLE runs ADD COLUMN parked_tier TEXT;
+  ALTER TABLE runs ADD COLUMN queue_pos INTEGER;
+  `,
+  // 0008 — fresh budget on resume: tokens already spent before the resume
+  // don't count against the new allowance (user story 33).
+  `
+  ALTER TABLE runs ADD COLUMN budget_baseline INTEGER NOT NULL DEFAULT 0;
   `,
 ];
 
@@ -270,7 +284,7 @@ export class Store {
       .prepare(
         `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
                 trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
-                resume_count AS resumeCount, parked_reason AS parkedReason, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+                resume_count AS resumeCount, parked_reason AS parkedReason, parked_tier AS parkedTier, budget_baseline AS budgetBaseline, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
          FROM runs WHERE id = ?`,
       )
       .get(id) as RunRow | undefined;
@@ -282,8 +296,8 @@ export class Store {
       .prepare(
         `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
                 trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
-                resume_count AS resumeCount, parked_reason AS parkedReason, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
-         FROM runs WHERE status IN ('running', 'queued') ORDER BY status = 'running' DESC, id LIMIT 1`,
+                resume_count AS resumeCount, parked_reason AS parkedReason, parked_tier AS parkedTier, budget_baseline AS budgetBaseline, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+         FROM runs WHERE status IN ('running', 'queued') ORDER BY status = 'running' DESC, queue_pos IS NULL, queue_pos, id LIMIT 1`,
       )
       .get() as RunRow | undefined;
   }
@@ -293,7 +307,7 @@ export class Store {
       .prepare(
         `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
                 trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
-                resume_count AS resumeCount, parked_reason AS parkedReason, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+                resume_count AS resumeCount, parked_reason AS parkedReason, parked_tier AS parkedTier, budget_baseline AS budgetBaseline, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
          FROM runs ORDER BY id DESC`,
       )
       .all() as RunRow[];
@@ -381,8 +395,37 @@ export class Store {
     this.db.prepare(`UPDATE stage_runs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
   }
 
-  setParkedReason(runId: number, reason: string | null): void {
-    this.db.prepare("UPDATE runs SET parked_reason = ? WHERE id = ?").run(reason, runId);
+  setParkedReason(runId: number, reason: string | null, tier?: string): void {
+    this.db
+      .prepare("UPDATE runs SET parked_reason = ?, parked_tier = ? WHERE id = ?")
+      .run(reason, tier ?? null, runId);
+  }
+
+  /** Manual triggers jump the FIFO queue (user story 11): queue_pos ahead of every queued run. */
+  moveToQueueFront(runId: number): void {
+    const min = this.db
+      .prepare("SELECT MIN(queue_pos) AS m FROM runs WHERE status = 'queued'")
+      .get() as { m: number | null };
+    this.db.prepare("UPDATE runs SET queue_pos = ? WHERE id = ?").run((min.m ?? 0) - 1, runId);
+  }
+
+  /** Freeze the fresh-budget baseline: tokens before this point are prepaid. */
+  setBudgetBaseline(runId: number, baseline: number): void {
+    this.db.prepare("UPDATE runs SET budget_baseline = ? WHERE id = ?").run(baseline, runId);
+  }
+
+  setParkedTier(runId: number, tier: string | null): void {
+    this.db.prepare("UPDATE runs SET parked_tier = ? WHERE id = ?").run(tier, runId);
+  }
+
+  /** Runs of this flow that actually EXECUTED (started) on the given day. */
+  countRunsExecutedOn(flowName: string, dayKeyStr: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM runs WHERE flow_name = ? AND started_at IS NOT NULL AND substr(started_at, 1, 10) = ?",
+      )
+      .get(flowName, dayKeyStr) as { n: number };
+    return row.n;
   }
 
   // ---- ask gates (T5) ----

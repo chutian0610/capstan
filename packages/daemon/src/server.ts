@@ -8,7 +8,7 @@ import { installPack } from "./install.ts";
 import type { PiRunner } from "./pi-runner.ts";
 import { discoverPacks } from "./packs.ts";
 import { parseFlow, type FlowDefinition } from "./flow.ts";
-import { RunEngine } from "./run-engine.ts";
+import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
 import type { RunRow, Store, WorkspaceRow } from "./store.ts";
@@ -25,6 +25,8 @@ export interface DaemonOptions {
   workspacesRoot?: string;
   /** Watch debounce window override (tests shorten it); default 30s. */
   watchDebounceMs?: number;
+  /** Leash settings override (tests); spec defaults otherwise. */
+  budget?: import("./budget.ts").BudgetConfig;
   store: Store;
   runner: PiRunner;
 }
@@ -53,6 +55,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   const engine = new RunEngine({
     store: options.store,
     runner: options.runner,
+    budget: options.budget,
     workspaceRoot: (workspaceId) => {
       const ws = options.store.getWorkspace(workspaceId);
       if (!ws) throw new Error(`workspace not found: ${workspaceId}`);
@@ -262,7 +265,16 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
           return;
         }
         const inputs = body?.inputs ?? {};
-        const runId = engine.startRun({ workspaceId, flow: loaded.flow, trigger: "manual", inputs });
+        let runId: number;
+        try {
+          runId = engine.startRun({ workspaceId, flow: loaded.flow, trigger: "manual", inputs });
+        } catch (error) {
+          if (error instanceof DailyCapReachedError) {
+            sendJson(res, 429, { error: error.message });
+            return;
+          }
+          throw error;
+        }
         sendJson(res, 202, { runId, flowName: loaded.flow.name, snapshotFrozen: true });
       },
     },
@@ -366,6 +378,7 @@ function runSummary(run: RunRow) {
     outputTokens: run.outputTokens,
     resumeCount: run.resumeCount,
     parkedReason: run.parkedReason,
+    parkedTier: run.parkedTier,
     createdAt: run.createdAt,
     startedAt: run.startedAt,
     finishedAt: run.finishedAt,

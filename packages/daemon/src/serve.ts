@@ -10,6 +10,8 @@ export interface ServeOptions {
   packsRoot?: string;
   /** Watch debounce window override (tests shorten it); default 30s. */
   watchDebounceMs?: number;
+  /** Leash settings override (tests); spec defaults otherwise. */
+  budget?: import("./budget.ts").BudgetConfig;
   /** Runner override (tests); real vendored pi (faux model) by default. */
   runner?: import("./pi-runner.ts").PiRunner;
   /** Force the scripted fake runner even in serve (tests without pi). */
@@ -31,6 +33,7 @@ export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> 
     stateRoot: options.stateRoot,
     packsRoot: options.packsRoot,
     watchDebounceMs: options.watchDebounceMs,
+    budget: options.budget,
     store,
     runner,
   });
