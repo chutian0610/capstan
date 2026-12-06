@@ -109,7 +109,36 @@ const MIGRATIONS: string[] = [
   ALTER TABLE runs ADD COLUMN parked_reason TEXT;
   ALTER TABLE stage_runs ADD COLUMN last_gate_reason TEXT;
   `,
+  // 0004 — ask gates (T5: structured question/answer, approve/reject).
+  `
+  CREATE TABLE ask_gates (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    stage_index INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    recommended TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    answer_note TEXT,
+    created_at TEXT NOT NULL,
+    answered_at TEXT
+  );
+  `,
 ];
+
+export type AskGateStatus = "open" | "approved" | "rejected";
+
+export interface AskGateRow {
+  id: number;
+  runId: number;
+  stageIndex: number;
+  question: string;
+  /** Recommended answer from the producing agent; null = explicit needs-human. */
+  recommended: string | null;
+  status: AskGateStatus;
+  answerNote: string | null;
+  createdAt: string;
+  answeredAt: string | null;
+}
 
 export class Store {
   private readonly db: Database.Database;
@@ -317,6 +346,58 @@ export class Store {
 
   setParkedReason(runId: number, reason: string | null): void {
     this.db.prepare("UPDATE runs SET parked_reason = ? WHERE id = ?").run(reason, runId);
+  }
+
+  // ---- ask gates (T5) ----
+
+  createAskGate(runId: number, stageIndex: number, question: string, recommended: string | null): AskGateRow {
+    const info = this.db
+      .prepare("INSERT INTO ask_gates (run_id, stage_index, question, recommended, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(runId, stageIndex, question, recommended, new Date().toISOString());
+    return this.getAskGate(Number(info.lastInsertRowid))!;
+  }
+
+  getAskGate(id: number): AskGateRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, question, recommended, status,
+                answer_note AS answerNote, created_at AS createdAt, answered_at AS answeredAt
+         FROM ask_gates WHERE id = ?`,
+      )
+      .get(id) as AskGateRow | undefined;
+  }
+
+  getOpenAskGate(runId: number): AskGateRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, question, recommended, status,
+                answer_note AS answerNote, created_at AS createdAt, answered_at AS answeredAt
+         FROM ask_gates WHERE run_id = ? AND status = 'open' ORDER BY id LIMIT 1`,
+      )
+      .get(runId) as AskGateRow | undefined;
+  }
+
+  listAskGates(runId: number): AskGateRow[] {
+    return this.db
+      .prepare(
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, question, recommended, status,
+                answer_note AS answerNote, created_at AS createdAt, answered_at AS answeredAt
+         FROM ask_gates WHERE run_id = ? ORDER BY id`,
+      )
+      .all(runId) as AskGateRow[];
+  }
+
+  answerAskGate(
+    id: number,
+    status: "approved" | "rejected",
+    answerNote: string | null,
+  ): AskGateRow {
+    this.db
+      .prepare("UPDATE ask_gates SET status = ?, answer_note = ?, answered_at = ? WHERE id = ? AND status = 'open'")
+      .run(status, answerNote, new Date().toISOString(), id);
+    const gate = this.getAskGate(id);
+    if (!gate || gate.status !== status) throw new Error(`ask gate ${id} is not open`);
+    return gate;
   }
 
   close(): void {

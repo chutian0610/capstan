@@ -32,6 +32,7 @@ export class FakePiRunner implements PiRunner {
     let outputTokens = 0;
     let finalText = "";
     const artifacts: Array<{ path: string; content: string }> = [];
+    let askQuestion: SessionResult["askQuestion"];
     for (const event of events as SessionEvent[]) {
       if (event.type === "usage") {
         inputTokens += event.inputTokens;
@@ -40,9 +41,11 @@ export class FakePiRunner implements PiRunner {
         finalText += event.text;
       } else if (event.type === "artifact") {
         artifacts.push({ path: event.path, content: event.content });
+      } else if (event.type === "ask") {
+        askQuestion = { question: event.question, recommended: event.recommended };
       }
     }
     void options; // The fake ignores prompts; the real runner (T3+) will not.
-    return { events, finalText, inputTokens, outputTokens, artifacts };
+    return { events, finalText, inputTokens, outputTokens, artifacts, ...(askQuestion ? { askQuestion } : {}) };
   }
 }

@@ -29,6 +29,8 @@ export class RunEngine {
   private readonly opts: RunEngineOptions;
   private readonly maxStageRetries: number;
   private pumping = false;
+  /** Approved ask-gate notes awaiting injection into the next stage (T5). */
+  private readonly approveNoteByRun = new Map<number, string>();
 
   constructor(options: RunEngineOptions) {
     this.opts = options;
@@ -67,6 +69,38 @@ export class RunEngine {
   }
 
   /**
+   * Answer the run's open ask gate (T5). approve → the run continues from the
+   * NEXT stage (the gated stage's output already passed artifacts); the note
+   * is injected into the next stage's session. reject → terminal `rejected`,
+   * not a failure (user story 17).
+   */
+  answerAsk(runId: number, decision: "approve" | "reject", note: string | null): void {
+    const store = this.opts.store;
+    const run = store.getRun(runId);
+    if (!run) throw new Error(`run not found: ${runId}`);
+    if (run.status !== "parked") throw new Error(`run ${runId} is not parked (status: ${run.status})`);
+    const gate = store.getOpenAskGate(runId);
+    if (!gate) throw new Error(`run ${runId} has no open ask gate`);
+    store.answerAskGate(gate.id, decision === "approve" ? "approved" : "rejected", note);
+    if (decision === "reject") {
+      store.setRunStatus(runId, "rejected", { finishedAt: new Date().toISOString() });
+      store.setParkedReason(runId, null);
+      return;
+    }
+    // approve: the gated stage does NOT rerun (its output already passed
+    // artifacts; decision #11) — mark it complete so resume starts at the
+    // stage AFTER it, with the note injected into that session.
+    const gatedStage = store.listStageRuns(runId).find((s) => s.stageIndex === gate.stageIndex);
+    if (gatedStage) {
+      store.setStageRunStatus(gatedStage.id, "completed", { finishedAt: new Date().toISOString() });
+    }
+    store.setRunStatus(runId, "queued");
+    store.setParkedReason(runId, null);
+    this.approveNoteByRun.set(runId, note ?? "");
+    void this.pump();
+  }
+
+  /**
    * Execute queued runs serially. Re-entrant safe: while a run executes the
    * pump flag is held, queued runs chain after it.
    */
@@ -92,10 +126,12 @@ export class RunEngine {
     } else {
       store.setRunStatus(runId, "running");
     }
-    // Resume semantics: start from the first non-completed stage; a run with
-    // no stage rows yet starts from 0.
+    // Resume semantics: start from the first non-completed stage. With no
+    // rows at all that's 0; with all rows completed that's the next row slot
+    // (later stages may still exist beyond the recorded rows).
     const firstIncomplete = stageRows.findIndex((stage) => stage.status !== "completed");
-    const startIndex = firstIncomplete === -1 ? (stageRows.length === 0 ? 0 : flow.stages.length) : firstIncomplete;
+    const startIndex =
+      firstIncomplete === -1 ? Math.min(stageRows.length, flow.stages.length) : firstIncomplete;
     const root = this.opts.workspaceRoot(store.getRun(runId)!.workspaceId);
     let outcome: "completed" | "parked" | "failed" = "completed";
     try {
@@ -149,11 +185,12 @@ export class RunEngine {
       store.setStageRunStatus(stageRun.id, "running", { attempts, startedAt: stageRun.startedAt ?? new Date().toISOString() });
       const sessionOptions: SessionOptions = {
         systemPrompt: stage.skill,
-        userMessage: renderUserMessage(inputs),
+        userMessage: renderUserMessage(inputs, this.approveNoteByRun.get(runId)),
         allowedTools: stage.tools,
         maxOutputTokens: 4096, // Budget leash wiring lands in T8; per-session cap for now.
       };
       const result = await this.opts.runner.runSession(sessionOptions);
+      this.approveNoteByRun.delete(runId);
       const run = store.getRun(runId)!;
       store.addRunTokens(run.id, result.inputTokens, result.outputTokens);
 
@@ -162,6 +199,18 @@ export class RunEngine {
         ? artifactsGate(result.artifacts as ArtifactCandidate[], parseArtifactsGate(stage.gate))
         : ({ decision: "pass" } as GateVerdict);
       if (verdict.decision === "pass") {
+        // Ask gate on this stage's output? (T5) The producing session's
+        // structured question wins; the YML question text is the fallback.
+        const askConfig = parseAskGate(stage.gate);
+        if (askConfig) {
+          const question = result.askQuestion?.question ?? askConfig.question ?? "Review this stage's output";
+          const recommended = result.askQuestion?.recommended ?? null;
+          store.createAskGate(runId, index, question, recommended);
+          const reason = recommended === null ? `needs-human: ${question}` : `ask: ${question}`;
+          store.setStageRunStatus(stageRun.id, "parked", { attempts, lastGateReason: reason });
+          store.setParkedReason(runId, reason);
+          return "parked";
+        }
         store.setStageRunStatus(stageRun.id, "completed", {
           attempts,
           outputTokens: result.outputTokens,
@@ -197,7 +246,15 @@ function parseArtifactsGate(gate: unknown): Parameters<typeof artifactsGate>[1] 
   return config;
 }
 
-function renderUserMessage(inputs: Record<string, unknown>): string {
-  if (Object.keys(inputs).length === 0) return "";
-  return `Inputs:\n${JSON.stringify(inputs, null, 2)}`;
+function renderUserMessage(inputs: Record<string, unknown>, approveNote?: string): string {
+  const parts: string[] = [];
+  if (approveNote) parts.push(`Reviewer note (approved): ${approveNote}`);
+  if (Object.keys(inputs).length > 0) parts.push(`Inputs:\n${JSON.stringify(inputs, null, 2)}`);
+  return parts.join("\n\n");
+}
+
+function parseAskGate(gate: unknown): { question?: string } | null {
+  const g = gate as { ask?: { question?: string } } | undefined;
+  if (!g || !g.ask) return null;
+  return { question: g.ask.question };
 }

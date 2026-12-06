@@ -234,6 +234,53 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
       },
     },
     {
+      // Answer the run's open ask gate (T5, user stories 14-17).
+      method: "POST",
+      pattern: "/runs/:id/ask",
+      handler: async (req, res, params) => {
+        const body = (await readJsonBody(req)) as { decision?: string; note?: string } | undefined;
+        const decision = body?.decision;
+        if (decision !== "approve" && decision !== "reject") {
+          sendJson(res, 400, { error: "decision must be 'approve' or 'reject'" });
+          return;
+        }
+        try {
+          engine.answerAsk(Number(params.id), decision, body?.note ?? null);
+        } catch (error) {
+          sendJson(res, 409, { error: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        const run = store.getRun(Number(params.id))!;
+        sendJson(res, 202, { answered: true, status: run.status });
+      },
+    },
+    {
+      // Pending-review inbox: open ask gates across all runs (console 待审视图).
+      method: "GET",
+      pattern: "/pending",
+      handler: async (_req, res) => {
+        const pending = store
+          .listRuns()
+          .filter((r) => r.status === "parked")
+          .flatMap((r) => {
+            const gate = store.getOpenAskGate(r.id);
+            if (!gate) return [];
+            return [
+              {
+                gateId: gate.id,
+                runId: r.id,
+                flowName: r.flowName,
+                stageIndex: gate.stageIndex,
+                question: gate.question,
+                recommended: gate.recommended,
+                createdAt: gate.createdAt,
+              },
+            ];
+          });
+        sendJson(res, 200, { pending });
+      },
+    },
+    {
       method: "GET",
       pattern: "/runs/:id",
       handler: async (_req, res, params) => {
@@ -247,6 +294,7 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
           flowSnapshot: JSON.parse(run.flowSnapshot),
           inputs: JSON.parse(run.inputs),
           stages: store.listStageRuns(run.id),
+          askGates: store.listAskGates(run.id),
         });
       },
     },

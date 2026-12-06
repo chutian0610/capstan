@@ -11,6 +11,8 @@ export type SessionEvent =
   | { type: "usage"; inputTokens: number; outputTokens: number }
   /** The session produced a file artifact (workspace-relative path). */
   | { type: "artifact"; path: string; content: string }
+  /** The session raised an ask-gate question (T5: structured, engine-parked). */
+  | { type: "ask"; question: string; recommended: string | null }
   | { type: "session_end"; reason: "completed" | "aborted" | "error"; error?: string };
 
 export interface SessionOptions {
@@ -31,6 +33,12 @@ export interface SessionResult {
   outputTokens: number;
   /** Files the session produced (extracted from artifact events / tool calls). */
   artifacts: Array<{ path: string; content: string }>;
+  /**
+   * Structured ask-gate question produced by the session (T5). Absent when the
+   * session didn't raise one; the engine then falls back to the YML question
+   * template.
+   */
+  askQuestion?: { question: string; recommended: string | null };
 }
 
 /**
