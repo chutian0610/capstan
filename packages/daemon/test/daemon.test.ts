@@ -135,11 +135,13 @@ test("debug pi-session endpoint replays scripted JSONL round-trip", async () => 
 });
 
 test("debug endpoint surfaces runner errors as 500", async () => {
-  const { daemon } = await startTestDaemon();
   // FakePiRunner starts empty → no scripted scenario → error path.
-  const empty = await serve({ stateRoot: mkdtempSync(join(tmpdir(), "capstan-test-")), token: "fixed-token" });
+  const empty = await serve({
+    stateRoot: mkdtempSync(join(tmpdir(), "capstan-test-")),
+    token: "fixed-token",
+    fakeRunner: true,
+  });
   daemons.push(empty);
-  void daemon;
   const res = await httpRequest(
     empty,
     "POST",

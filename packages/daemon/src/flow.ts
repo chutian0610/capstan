@@ -1,0 +1,191 @@
+/**
+ * Minimal flow.yml model + parser for T3. The full schema and validator grow
+ * with each ticket (gates in T4-T6, watch triggers in T7); the parser stays a
+ * deliberately tiny YAML-subset reader until then (spec §10).
+ */
+export interface ManualInputField {
+  name: string;
+  type: "text" | "multi-file";
+  label: string;
+}
+
+export interface FlowTrigger {
+  manual: { inputs: ManualInputField[] };
+}
+
+export interface FlowStage {
+  name: string;
+  /** Skill name resolved from the pack; becomes the session system prompt. */
+  skill: string;
+  /** Physical tool whitelist (user story 5); empty = no tools. */
+  tools: string[];
+  /** Placeholder until gates land in T4; absent = no gate. */
+  gate?: unknown;
+}
+
+export interface FlowDefinition {
+  name: string;
+  title: string;
+  triggers: FlowTrigger;
+  stages: FlowStage[];
+}
+
+export class FlowParseError extends Error {}
+
+export function parseFlow(raw: string): FlowDefinition {
+  const lines = tokenize(raw);
+  if (lines.length === 0) throw new FlowParseError("flow: empty document");
+  const [rootNode] = parseMapping(lines, 0, 0);
+  const root = rootNode.value;
+  const name = requireString(root, "name");
+  const title = requireString(root, "title");
+
+  const triggersNode = root.nodes.triggers;
+  if (!triggersNode || triggersNode.kind !== "mapping") throw new FlowParseError("flow: missing triggers");
+  const manualNode = triggersNode.value.nodes.manual;
+  if (!manualNode || manualNode.kind !== "mapping") throw new FlowParseError("flow: triggers.manual is required (v1)");
+  const inputs: ManualInputField[] = [];
+  const inputsNode = manualNode.value.nodes.inputs;
+  if (inputsNode && inputsNode.kind === "list") {
+    for (const item of inputsNode.value.items) {
+      if (item.kind !== "mapping") throw new FlowParseError("flow: inputs items must be mappings");
+      inputs.push({
+        name: requireString(item.value, "name"),
+        type: parseInputType(requireString(item.value, "type")),
+        label: requireString(item.value, "label"),
+      });
+    }
+  }
+
+  const stages: FlowStage[] = [];
+  const stagesNode = root.nodes.stages;
+  if (stagesNode && stagesNode.kind === "list") {
+    for (const item of stagesNode.value.items) {
+      if (item.kind !== "mapping") throw new FlowParseError("flow: stages items must be mappings");
+      const stage: FlowStage = {
+        name: requireString(item.value, "name"),
+        skill: requireString(item.value, "skill"),
+        tools: readStringList(item.value.nodes.tools),
+      };
+      const gate = item.value.nodes.gate;
+      if (gate) stage.gate = nodeToPlain(gate);
+      stages.push(stage);
+    }
+  }
+  return { name, title, triggers: { manual: { inputs } }, stages };
+}
+
+function parseInputType(value: string): ManualInputField["type"] {
+  if (value === "text" || value === "multi-file") return value;
+  throw new FlowParseError(`flow: unknown input type: ${value}`);
+}
+
+// ---- tiny YAML subset (recursive descent) ----
+// Supports what flow.yml needs today: nested mappings, lists of scalars,
+// lists of mappings, scalars; # comments; indentation-delimited. Replaced by a
+// real parser when the full validator lands (spec §10).
+
+interface YamlScalarNode {
+  kind: "scalar";
+  value: string;
+}
+interface YamlMappingNode {
+  kind: "mapping";
+  value: { nodes: Record<string, YamlNode> };
+}
+interface YamlListNode {
+  kind: "list";
+  value: { items: YamlNode[] };
+}
+type YamlNode = YamlScalarNode | YamlMappingNode | YamlListNode;
+
+interface Line {
+  indent: number;
+  text: string;
+}
+
+function tokenize(raw: string): Line[] {
+  return raw
+    .split("\n")
+    .map((rawLine) => ({ indent: rawLine.length - rawLine.trimStart().length, text: rawLine.trim() }))
+    .filter((line) => line.text.length > 0 && !line.text.startsWith("#"));
+}
+
+/** Parse a mapping at exactly `indent`; returns [node, nextIndex]. */
+function parseMapping(lines: Line[], start: number, indent: number): [YamlMappingNode, number] {
+  const nodes: Record<string, YamlNode> = {};
+  let i = start;
+  while (i < lines.length && lines[i]!.indent === indent) {
+    const kv = /^([^:]+):\s*(.*)$/.exec(lines[i]!.text);
+    if (!kv) throw new FlowParseError(`flow: expected key: value, got "${lines[i]!.text}"`);
+    const key = kv[1]!.trim();
+    const rest = kv[2]!.trim();
+    i++;
+    if (rest.length > 0) {
+      nodes[key] = { kind: "scalar", value: stripQuotes(rest) };
+    } else {
+      const [child, next] = parseBlock(lines, i, indent);
+      nodes[key] = child;
+      i = next;
+    }
+  }
+  return [{ kind: "mapping", value: { nodes } }, i];
+}
+
+/** Parse a nested block (list or mapping) below a bare key. */
+function parseBlock(lines: Line[], start: number, parentIndent: number): [YamlNode, number] {
+  const line = lines[start];
+  if (!line || line.indent <= parentIndent) {
+    return [{ kind: "scalar", value: "" }, start];
+  }
+  const childIndent = line.indent;
+  if (line.text.startsWith("- ")) {
+    const items: YamlNode[] = [];
+    let i = start;
+    while (i < lines.length && lines[i]!.indent === childIndent && lines[i]!.text.startsWith("- ")) {
+      const rest = lines[i]!.text.slice(2).trim();
+      const kv = /^([^:]+):\s*(.*)$/.exec(rest);
+      if (kv && rest.includes(":")) {
+        // Mapping item: first key inline after "- ", continuation lines below.
+        // Parse a synthetic array starting at the inline key; the returned next
+        // index tells us exactly how many continuation lines were consumed
+        // (including nested lists like tools under a stage).
+        const itemIndent = childIndent + 2;
+        const inline: Line = { indent: itemIndent, text: rest };
+        const [mapping, consumed] = parseMapping([inline, ...lines.slice(i + 1)], 0, itemIndent);
+        items.push(mapping);
+        i += consumed; // consumed counts the synthetic inline line + continuations
+      } else {
+        items.push({ kind: "scalar", value: stripQuotes(rest) });
+        i++;
+      }
+    }
+    return [{ kind: "list", value: { items } }, i];
+  }
+  return parseMapping(lines, start, childIndent);
+}
+
+function readStringList(node: YamlNode | undefined): string[] {
+  if (!node || node.kind !== "list") return [];
+  return node.value.items.map((item) => (item.kind === "scalar" ? item.value : JSON.stringify(item)));
+}
+
+function nodeToPlain(node: YamlNode): unknown {
+  if (node.kind === "scalar") return node.value;
+  if (node.kind === "list") return node.value.items.map(nodeToPlain);
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node.value.nodes)) out[key] = nodeToPlain(value);
+  return out;
+}
+
+function requireString(node: YamlMappingNode["value"], key: string): string {
+  const child = node.nodes[key];
+  if (!child || child.kind !== "scalar") throw new FlowParseError(`flow: missing string field "${key}"`);
+  return child.value;
+}
+
+function stripQuotes(value: string): string {
+  const q = value[0];
+  if ((q === '"' || q === "'") && value.endsWith(q)) return value.slice(1, -1);
+  return value;
+}

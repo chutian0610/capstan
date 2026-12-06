@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TokenAuth } from "./auth.ts";
@@ -6,8 +7,10 @@ import { debugRoutes } from "./debug-routes.ts";
 import { installPack } from "./install.ts";
 import type { PiRunner } from "./pi-runner.ts";
 import { discoverPacks } from "./packs.ts";
-import { matchRoute, sendJson, type Route } from "./router.ts";
-import type { Store, WorkspaceRow } from "./store.ts";
+import { parseFlow, type FlowDefinition } from "./flow.ts";
+import { RunEngine } from "./run-engine.ts";
+import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
+import type { RunRow, Store, WorkspaceRow } from "./store.ts";
 
 export interface DaemonOptions {
   host?: string;
@@ -44,10 +47,20 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
 
   const packsRoot = options.packsRoot ?? defaultPacksRoot();
   const workspacesRoot = options.workspacesRoot ?? join(options.stateRoot ?? defaultStateRoot(), "workspaces");
+  const engine = new RunEngine({
+    store: options.store,
+    runner: options.runner,
+    workspaceRoot: (workspaceId) => {
+      const ws = options.store.getWorkspace(workspaceId);
+      if (!ws) throw new Error(`workspace not found: ${workspaceId}`);
+      return ws.root;
+    },
+  });
   const routes: Route[] = [
     ...debugRoutes(options.runner),
     ...systemRoutes(),
     ...packRoutes(options.store, packsRoot, workspacesRoot),
+    ...flowRoutes(options.store, packsRoot, engine),
   ];
 
   const server = createServer((req, res) => {
@@ -135,6 +148,111 @@ function packRoutes(store: Store, packsRoot: string, workspacesRoot: string): Ro
 
 function workspaceJson(ws: WorkspaceRow) {
   return { id: ws.id, packId: ws.packId, root: ws.root, createdAt: ws.createdAt };
+}
+
+function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[] {
+  function loadFlow(packName: string, flowName: string): { packDir: string; flow: FlowDefinition } | undefined {
+    const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === packName);
+    if (!pack) return undefined;
+    const flowPath = join(pack.dir, "workflows", `${flowName}.flow.yml`);
+    if (!existsSync(flowPath)) return undefined;
+    return { packDir: pack.dir, flow: parseFlow(readFileSync(flowPath, "utf8")) };
+  }
+
+  return [
+    {
+      // Flows with their manual-trigger input schemas (console renders the form).
+      method: "GET",
+      pattern: "/packs/:name/flows",
+      handler: async (_req, res, params) => {
+        const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === params.name);
+        if (!pack) {
+          sendJson(res, 404, { error: `pack not found: ${params.name}` });
+          return;
+        }
+        const workflowsDir = join(pack.dir, "workflows");
+        const flows = existsSync(workflowsDir)
+          ? readdirSync(workflowsDir)
+              .filter((f) => f.endsWith(".flow.yml"))
+              .map((f) => parseFlow(readFileSync(join(workflowsDir, f), "utf8")))
+          : [];
+        sendJson(res, 200, {
+          flows: flows.map((flow) => ({
+            name: flow.name,
+            title: flow.title,
+            stages: flow.stages.map((s) => s.name),
+            manualInputs: flow.triggers.manual.inputs,
+          })),
+        });
+      },
+    },
+    {
+      // Manual trigger → queued run (user story 1). Inputs validated against
+      // the flow's declared schema; flow snapshot frozen at start (ADR-0004).
+      method: "POST",
+      pattern: "/packs/:name/flows/:flow/runs",
+      handler: async (req, res, params) => {
+        const loaded = loadFlow(params.name!, params.flow!);
+        if (!loaded) {
+          sendJson(res, 404, { error: `flow not found: ${params.name}/${params.flow}` });
+          return;
+        }
+        const body = (await readJsonBody(req)) as { workspaceId?: number; inputs?: Record<string, unknown> } | undefined;
+        const workspaceId = body?.workspaceId;
+        if (typeof workspaceId !== "number") {
+          sendJson(res, 400, { error: "workspaceId is required" });
+          return;
+        }
+        if (!store.getWorkspace(workspaceId)) {
+          sendJson(res, 404, { error: `workspace not found: ${workspaceId}` });
+          return;
+        }
+        const inputs = body?.inputs ?? {};
+        const runId = engine.startRun({ workspaceId, flow: loaded.flow, trigger: "manual", inputs });
+        sendJson(res, 202, { runId, flowName: loaded.flow.name, snapshotFrozen: true });
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/runs",
+      handler: async (_req, res) => {
+        sendJson(res, 200, { runs: store.listRuns().map(runSummary) });
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/runs/:id",
+      handler: async (_req, res, params) => {
+        const run = store.getRun(Number(params.id));
+        if (!run) {
+          sendJson(res, 404, { error: `run not found: ${params.id}` });
+          return;
+        }
+        sendJson(res, 200, {
+          ...runSummary(run),
+          flowSnapshot: JSON.parse(run.flowSnapshot),
+          inputs: JSON.parse(run.inputs),
+          stages: store.listStageRuns(run.id),
+        });
+      },
+    },
+  ];
+}
+
+function runSummary(run: RunRow) {
+  return {
+    id: run.id,
+    workspaceId: run.workspaceId,
+    flowName: run.flowName,
+    status: run.status,
+    trigger: run.trigger,
+    inputTokens: run.inputTokens,
+    outputTokens: run.outputTokens,
+    resumeCount: run.resumeCount,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+  };
 }
 
 function systemRoutes(): Route[] {

@@ -1,11 +1,15 @@
 # ingest: 喂文档 → 提炼 → 出处审查 → 入库
-# Skeleton for T2 (pack install); stages gain gates in T4-T6, watch trigger in T7.
+# T3 skeleton: single ungated stage proving the vertical path. Gates land in
+# T4-T6, the watch trigger and batch semantics in T7.
 name: ingest
 title: 知识录入
 triggers:
   manual:
     inputs:
-      files:
+      - name: files
         type: multi-file
         label: 选择要录入的文档
-stages: []
+stages:
+  - name: distill
+    skill: 学习包·提炼:把输入文档提炼为带出处的知识条目(markdown + frontmatter)
+    tools: []

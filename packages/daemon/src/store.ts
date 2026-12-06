@@ -19,6 +19,41 @@ export interface WorkspaceRow {
   createdAt: string;
 }
 
+export type RunStatus = "queued" | "running" | "parked" | "completed" | "rejected" | "cancelled" | "failed";
+
+export interface RunRow {
+  id: number;
+  workspaceId: number;
+  /** Flow name, e.g. "ingest". */
+  flowName: string;
+  status: RunStatus;
+  /** Parsed flow definition frozen at start (ADR-0004); JSON. */
+  flowSnapshot: string;
+  /** The trigger that started this run ("manual" in v1 non-scheduled paths). */
+  trigger: string;
+  /** Inputs as submitted at trigger time; JSON. */
+  inputs: string;
+  inputTokens: number;
+  outputTokens: number;
+  resumeCount: number;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export type StageStatus = "pending" | "running" | "completed" | "interrupted" | "cancelled" | "failed";
+
+export interface StageRunRow {
+  id: number;
+  runId: number;
+  stageIndex: number;
+  name: string;
+  status: StageStatus;
+  outputTokens: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
 const MIGRATIONS: string[] = [
   // 0001 — packs and workspaces (ADR-0002: workspace = pack instantiation).
   `
@@ -33,6 +68,34 @@ const MIGRATIONS: string[] = [
     pack_id INTEGER NOT NULL REFERENCES packs(id),
     root TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
+  );
+  `,
+  // 0002 — runs and per-stage records (ADR-0004: flow snapshot frozen at start).
+  `
+  CREATE TABLE runs (
+    id INTEGER PRIMARY KEY,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+    flow_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    flow_snapshot TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    inputs TEXT NOT NULL DEFAULT '{}',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    resume_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+  );
+  CREATE TABLE stage_runs (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    stage_index INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    finished_at TEXT
   );
   `,
 ];
@@ -111,6 +174,126 @@ export class Store {
     return this.db
       .prepare("SELECT id, pack_id AS packId, root, created_at AS createdAt FROM workspaces ORDER BY id")
       .all() as WorkspaceRow[];
+  }
+
+  // ---- runs ----
+
+  createRun(workspaceId: number, flowName: string, flowSnapshot: string, trigger: string, inputs: unknown): RunRow {
+    const createdAt = new Date().toISOString();
+    const info = this.db
+      .prepare(
+        "INSERT INTO runs (workspace_id, flow_name, status, flow_snapshot, trigger, inputs, created_at) VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+      )
+      .run(workspaceId, flowName, flowSnapshot, trigger, JSON.stringify(inputs ?? {}), createdAt);
+    return this.getRun(Number(info.lastInsertRowid))!;
+  }
+
+  getRun(id: number): RunRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
+                trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
+                resume_count AS resumeCount, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+         FROM runs WHERE id = ?`,
+      )
+      .get(id) as RunRow | undefined;
+  }
+
+  /** The single running run (v1 global serial), if any. */
+  getRunningRun(): RunRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
+                trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
+                resume_count AS resumeCount, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+         FROM runs WHERE status IN ('running', 'queued') ORDER BY status = 'running' DESC, id LIMIT 1`,
+      )
+      .get() as RunRow | undefined;
+  }
+
+  listRuns(): RunRow[] {
+    return this.db
+      .prepare(
+        `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
+                trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
+                resume_count AS resumeCount, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+         FROM runs ORDER BY id DESC`,
+      )
+      .all() as RunRow[];
+  }
+
+  setRunStatus(id: number, status: RunStatus, timestamps: { startedAt?: string; finishedAt?: string } = {}): void {
+    if (timestamps.startedAt !== undefined && timestamps.finishedAt !== undefined) {
+      this.db
+        .prepare("UPDATE runs SET status = ?, started_at = ?, finished_at = ? WHERE id = ?")
+        .run(status, timestamps.startedAt, timestamps.finishedAt, id);
+    } else if (timestamps.startedAt !== undefined) {
+      this.db.prepare("UPDATE runs SET status = ?, started_at = ? WHERE id = ?").run(status, timestamps.startedAt, id);
+    } else if (timestamps.finishedAt !== undefined) {
+      this.db.prepare("UPDATE runs SET status = ?, finished_at = ? WHERE id = ?").run(status, timestamps.finishedAt, id);
+    } else {
+      this.db.prepare("UPDATE runs SET status = ? WHERE id = ?").run(status, id);
+    }
+  }
+
+  addRunTokens(id: number, inputTokens: number, outputTokens: number): void {
+    this.db
+      .prepare("UPDATE runs SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE id = ?")
+      .run(inputTokens, outputTokens, id);
+  }
+
+  incrementResumeCount(id: number): void {
+    this.db.prepare("UPDATE runs SET resume_count = resume_count + 1 WHERE id = ?").run(id);
+  }
+
+  createStageRun(runId: number, index: number, name: string): StageRunRow {
+    const info = this.db
+      .prepare("INSERT INTO stage_runs (run_id, stage_index, name, status) VALUES (?, ?, ?, 'pending')")
+      .run(runId, index, name);
+    return this.getStageRun(Number(info.lastInsertRowid))!;
+  }
+
+  getStageRun(id: number): StageRunRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, name, status, output_tokens AS outputTokens,
+                started_at AS startedAt, finished_at AS finishedAt
+         FROM stage_runs WHERE id = ?`,
+      )
+      .get(id) as StageRunRow | undefined;
+  }
+
+  listStageRuns(runId: number): StageRunRow[] {
+    return this.db
+      .prepare(
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, name, status, output_tokens AS outputTokens,
+                started_at AS startedAt, finished_at AS finishedAt
+         FROM stage_runs WHERE run_id = ? ORDER BY stage_index`,
+      )
+      .all(runId) as StageRunRow[];
+  }
+
+  setStageRunStatus(
+    id: number,
+    status: StageStatus,
+    fields: { outputTokens?: number; startedAt?: string; finishedAt?: string } = {},
+  ): void {
+    const sets: string[] = ["status = ?"];
+    const values: unknown[] = [status];
+    if (fields.outputTokens !== undefined) {
+      sets.push("output_tokens = ?");
+      values.push(fields.outputTokens);
+    }
+    if (fields.startedAt !== undefined) {
+      sets.push("started_at = ?");
+      values.push(fields.startedAt);
+    }
+    if (fields.finishedAt !== undefined) {
+      sets.push("finished_at = ?");
+      values.push(fields.finishedAt);
+    }
+    values.push(id);
+    this.db.prepare(`UPDATE stage_runs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
   }
 
   close(): void {
