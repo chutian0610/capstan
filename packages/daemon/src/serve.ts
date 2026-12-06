@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakePiRunner } from "./fake-pi-runner.ts";
+import { loadNotifyConfig, dispatchNotify } from "./notifier.ts";
 import { RealPiRunner } from "./pi-runner-real.ts";
 import { loadProviderKeys } from "./provider-keys.ts";
 import { stateDir } from "./state-dir.ts";
@@ -54,6 +55,19 @@ export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> 
   const dir = stateDir(options.stateRoot);
   const token = options.token ?? dir.readSharedToken();
   const store = new Store(dir.dbPath);
+  // 主动通知(v2):Run 到达 parked/终态时 fan-out 到 ntfy/webhook。
+  // fire-and-forget:投递失败只落 stderr,绝不影响引擎。
+  const notifyConfig = loadNotifyConfig(dir.root);
+  if (notifyConfig.ntfy?.length || notifyConfig.webhook?.length) {
+    store.onRunStatusChange = (run) => {
+      void dispatchNotify(notifyConfig, {
+        runId: run.id,
+        flowName: run.flowName,
+        status: run.status,
+        reason: run.parkedReason,
+      });
+    };
+  }
   // Provider keys (~/.capstan/providers.json or env): Stages naming a
   // provider/model run against the real model when a key exists; otherwise
   // the runner falls back to the scripted faux provider. Custom gateways

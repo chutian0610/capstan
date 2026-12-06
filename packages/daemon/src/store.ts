@@ -206,6 +206,13 @@ export interface AskGateRow {
 
 export class Store {
   private readonly db: Database.Database;
+  /**
+   * Optional run-status transition observer (notifier seam). Invoked after
+   * every setRunStatus — the single write path for run state, so the hook
+   * sees every transition, in write order. Observers swallow their own
+   * errors; a broken notifier must never fail the engine's write.
+   */
+  onRunStatusChange?: (run: { id: number; flowName: string; status: RunStatus; parkedReason: string | null }) => void;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
@@ -337,6 +344,19 @@ export class Store {
       this.db.prepare("UPDATE runs SET status = ?, finished_at = ? WHERE id = ?").run(status, timestamps.finishedAt, id);
     } else {
       this.db.prepare("UPDATE runs SET status = ? WHERE id = ?").run(status, id);
+    }
+    this.notifyStatusChange(id, status);
+  }
+
+  /** Fire the observer after a status write; a throwing observer never breaks the write. */
+  private notifyStatusChange(id: number, status: RunStatus): void {
+    if (!this.onRunStatusChange) return;
+    try {
+      const run = this.getRun(id);
+      if (!run) return;
+      this.onRunStatusChange({ id: run.id, flowName: run.flowName, status, parkedReason: run.parkedReason });
+    } catch (error) {
+      console.error(`capstan: run-status observer failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
