@@ -1,0 +1,30 @@
+# write: 素材 → 起稿 → 编辑审查 → 发布落库。
+# v2 通用性验证包:与 learning 包共用引擎,零引擎改动是本包的验收标准之一。
+name: write
+title: 文章写作
+triggers:
+  manual:
+    inputs:
+      - name: topic
+        type: text
+        label: 文章主题
+stages:
+  - name: draft
+    skill: 作家包·起稿:围绕主题写一篇文章草稿(markdown,frontmatter 带 title 与 theme),写入 drafts/
+    tools:
+      - write
+  - name: edit
+    skill: 编辑审查:检查文章结构与事实,结构化提出问题与推荐
+    tools: []
+    gate:
+      artifacts:
+        expectedDirs:
+          - drafts
+      ask:
+        question: 这篇文章可以发布吗?
+  - name: publish
+    skill: 发布:文章已过编辑审查
+    tools: []
+    gate:
+      command:
+        name: writer/publish

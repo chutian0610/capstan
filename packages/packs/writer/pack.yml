@@ -1,0 +1,9 @@
+name: writer
+title: 作家包
+version: 0.1.0
+entryFlow: write
+watchDir: drafts
+# Asset directories created under the workspace root on install.
+assetDirs:
+  - drafts
+  - published

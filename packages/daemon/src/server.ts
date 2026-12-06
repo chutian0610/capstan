@@ -91,17 +91,20 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     trigger.start();
     scheduleTriggers.push(trigger);
   };
-  const attachWatcher = (workspaceId: number): void => {
+  const attachWatcher = (workspaceId: number, packName: string): void => {
     const ws = options.store.getWorkspace(workspaceId);
     if (!ws) return;
-    const inbox = join(ws.root, "inbox");
+    // Watch entry directory: pack.yml watchDir (default inbox).
+    const manifest = discoverPacks(packsRoot).find((p) => p.manifest.name === packName)?.manifest;
+    const watchDirName = manifest && "watchDir" in manifest ? String((manifest as { watchDir?: string }).watchDir ?? "inbox") : "inbox";
+    const inbox = join(ws.root, watchDirName);
     if (!existsSync(inbox)) return;
     const trigger = new WatchTrigger({
       dir: inbox,
       debounceMs: options.watchDebounceMs ?? 30_000,
       onBatch: (files) => {
         // Watch aggregation: one Run for the whole window (user story 21).
-        const flow = loadLearningIngestFlow(packsRoot);
+        const flow = loadEntryFlow(packsRoot, packName);
         if (!flow) return;
         engine.startRun({ workspaceId, flow, trigger: "watch", inputs: { files } });
       },
@@ -115,12 +118,14 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   if (recovered > 0) console.error(`capstan: recovered ${recovered} interrupted stage(s) from previous process`);
 
   for (const ws of options.store.listWorkspaces()) {
-    attachWatcher(ws.id);
-    // v1: a workspace's flow with a declared schedule gets its trigger.
-    const learning = loadLearningIngestFlow(packsRoot);
-    if (learning) {
-      const cron = (learning.triggers as unknown as { schedule?: { cron?: string } }).schedule?.cron;
-      if (cron) attachSchedule(ws.id, learning);
+    const packRow = options.store.listPacks().find((p) => p.id === ws.packId);
+    const packName = packRow?.name ?? "learning";
+    attachWatcher(ws.id, packName);
+    // A workspace's entry flow with a declared schedule gets its trigger.
+    const entry = loadEntryFlow(packsRoot, packName);
+    if (entry) {
+      const cron = (entry.triggers as unknown as { schedule?: { cron?: string } }).schedule?.cron;
+      if (cron) attachSchedule(ws.id, entry);
     }
   }
 
@@ -171,15 +176,23 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   };
 }
 
-/** v1 watch path: the learning ingest flow is the only watchable workflow. */
-function loadLearningIngestFlow(packsRoot: string): FlowDefinition | null {
-  const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === "learning");
-  const flowPath = pack ? join(pack.dir, "workflows", "ingest.flow.yml") : null;
-  if (!flowPath || !existsSync(flowPath)) return null;
-  return parseFlow(readFileSync(flowPath, "utf8"));
+/** Load a pack's entry flow (pack.yml entryFlow; fallback: its only flow). */
+function loadEntryFlow(packsRoot: string, packName: string): FlowDefinition | null {
+  const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === packName);
+  if (!pack) return null;
+  const flowsDir = join(pack.dir, "workflows");
+  if (!existsSync(flowsDir)) return null;
+  const candidates = pack.manifest.entryFlow
+    ? [`${pack.manifest.entryFlow}.flow.yml`]
+    : readdirSync(flowsDir).filter((f) => f.endsWith(".flow.yml"));
+  for (const candidate of candidates) {
+    const flowPath = join(flowsDir, candidate);
+    if (existsSync(flowPath)) return parseFlow(readFileSync(flowPath, "utf8"));
+  }
+  return null;
 }
 
-function packRoutes(store: Store, packsRoot: string, workspacesRoot: string, attachWatcher: (workspaceId: number) => void): Route[] {
+function packRoutes(store: Store, packsRoot: string, workspacesRoot: string, attachWatcher: (workspaceId: number, packName: string) => void): Route[] {
   return [
     {
       // Console "packs" view: discovered packs with installed state (user story 48).
@@ -213,7 +226,7 @@ function packRoutes(store: Store, packsRoot: string, workspacesRoot: string, att
           return;
         }
         const result = installPack(store, pack, resolve(workspacesRoot));
-        if (result.created) attachWatcher(result.workspaceId);
+        if (result.created) attachWatcher(result.workspaceId, pack.manifest.name);
         const ws = store.getWorkspace(result.workspaceId)!;
         sendJson(res, result.created ? 201 : 200, {
           installed: true,

@@ -1,6 +1,7 @@
 name: learning
 title: 学习包
 version: 0.1.0
+entryFlow: ingest
 # Workspace asset directories created under the workspace root on install.
 assetDirs:
   - inbox

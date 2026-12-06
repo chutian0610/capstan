@@ -444,7 +444,22 @@ export class RunEngine {
         // physical: rejected candidates never reach the workspace store.
         const commitConfig = parseCommitGate(stage.gate);
         if (commitConfig) {
-          const commitOutcome = this.runCommitGate(runId, workspaceRoot, result.artifacts);
+          // Command namespace dispatch (v2 generality): any pack-qualified
+          // commit/publish command shares the fingerprint-commit semantics.
+          // Unknown commands park with a clear reason instead of misbehaving.
+          const name = commitConfig.command ?? "";
+          if (!/^(learning|writer)\/(commit|publish)$/.test(name)) {
+            store.setStageRunStatus(stageRun.id, "parked", {
+              attempts,
+              lastGateReason: `unknown command gate: ${name}`,
+            });
+            store.setParkedReason(runId, `unknown command gate: ${name}`, "command");
+            return "parked";
+          }
+          // commit (archive external knowledge) demands provenance; publish
+          // (land your own writing) does not — provenance is intrinsic.
+          const requireProvenance = name.endsWith("/commit");
+          const commitOutcome = this.runCommitGate(runId, workspaceRoot, result.artifacts, { requireProvenance });
           if (commitOutcome !== "pass") {
             // External-edit conflicts park immediately: retrying can't help —
             // the user must decide (user story 37-38).
@@ -519,6 +534,7 @@ export class RunEngine {
     runId: number,
     workspaceRoot: string,
     artifacts: Array<{ path: string; content: string }>,
+    options: { requireProvenance: boolean },
   ): "pass" | { reason: string; conflict: boolean } {
     const store = this.opts.store;
     const run = store.getRun(runId)!;
@@ -526,25 +542,34 @@ export class RunEngine {
       // The entry's frontmatter carries its own provenance; the gate hashes
       // the declared source path/URL and compares against the recorded hash.
       const declared = parseFrontmatterProvenance(artifact.content);
-      if (!declared) return { reason: `${artifact.path}: entry lacks source/source_hash frontmatter`, conflict: false };
+      let fingerprint: string;
+      if (!declared) {
+        // publish semantics: own writing lands without external provenance.
+        if (options.requireProvenance) {
+          return { reason: `${artifact.path}: entry lacks source/source_hash frontmatter`, conflict: false };
+        }
+        fingerprint = `local:${artifact.path}@no-provenance`;
+      } else {
       // Web sources (http/https) verify against the fetch-time snapshot hash —
       // the snapshot isn't on disk. Local sources hash-verify against the file.
-      const isWeb = /^https?:\/\//.test(declared.source);
+      const isWeb = /^https?:\/\//.test(declared!.source);
       const candidate: CommitCandidate = {
         path: artifact.path,
         content: artifact.content,
         provenance: isWeb
-          ? { kind: "web", url: declared.source, sourceHash: declared.sourceHash }
-          : { kind: "local", path: declared.source, sourceHash: declared.sourceHash },
+          ? { kind: "web", url: declared!.source, sourceHash: declared!.sourceHash }
+          : { kind: "local", path: declared!.source, sourceHash: declared!.sourceHash },
       };
       // Source content: the original file in the workspace inbox, if present.
-      const sourcePath = isWeb ? null : join(workspaceRoot, declared.source);
+      const sourcePath = isWeb ? null : join(workspaceRoot, declared!.source);
       let sourceContent: string | null = null;
       if (sourcePath && existsSync(sourcePath)) {
         sourceContent = readFileSync(sourcePath, "utf8");
       }
       const verdict = commitGate(candidate, sourceContent);
       if (verdict.decision === "reject") return { reason: `${artifact.path}: ${verdict.reason}`, conflict: false };
+      fingerprint = verdict.fingerprint;
+      } // end provenance block
       // External-edit check: never silently overwrite (user story 37).
       const target = join(workspaceRoot, artifact.path);
       if (existsSync(target)) {
@@ -562,7 +587,7 @@ export class RunEngine {
         workspaceId: run.workspaceId,
         path: artifact.path,
         contentHash: hashLocalFile(artifact.path, artifact.content),
-        fingerprint: verdict.fingerprint,
+        fingerprint,
         schemaStatus: "valid",
         runId,
       });

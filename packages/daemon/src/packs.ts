@@ -8,6 +8,10 @@ export interface PackManifest {
   version: string;
   /** Asset directories created under the workspace root on install. */
   assetDirs: string[];
+  /** Flow that watch/schedule triggers drive (defaults to the pack's only flow). */
+  entryFlow?: string;
+  /** Directory watched for new files (default inbox). */
+  watchDir?: string;
 }
 
 export interface DiscoveredPack {
@@ -62,13 +66,15 @@ export function parsePackYml(raw: string): PackManifest | undefined {
       continue;
     }
   }
-  const { name, title, version } = fields;
+  const { name, title, version, entryFlow, watchDir } = fields;
   if (!name || !title || !version) return undefined;
   return {
     name: stripQuotes(name),
     title: stripQuotes(title),
     version: stripQuotes(version),
     assetDirs: listKey === "assetDirs" ? listItems.map(stripQuotes) : [],
+    ...(entryFlow ? { entryFlow: stripQuotes(entryFlow) } : {}),
+    ...(watchDir ? { watchDir: stripQuotes(watchDir) } : {}),
   };
 }
 
