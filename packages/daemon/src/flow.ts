@@ -21,6 +21,9 @@ export interface FlowStage {
   tools: string[];
   /** Placeholder until gates land in T4; absent = no gate. */
   gate?: unknown;
+  /** Per-Stage model/provider (user story 51); consumed by the real runner. */
+  provider?: string;
+  model?: string;
 }
 
 export interface FlowDefinition {
@@ -67,6 +70,10 @@ export function parseFlow(raw: string): FlowDefinition {
         skill: requireString(item.value, "skill"),
         tools: readStringList(item.value.nodes.tools),
       };
+      const provider = item.value.nodes.provider;
+      if (provider && provider.kind === "scalar") stage.provider = provider.value;
+      const model = item.value.nodes.model;
+      if (model && model.kind === "scalar") stage.model = model.value;
       const gate = item.value.nodes.gate;
       if (gate) stage.gate = nodeToPlain(gate);
       stages.push(stage);

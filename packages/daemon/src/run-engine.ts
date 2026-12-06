@@ -371,6 +371,8 @@ export class RunEngine {
         allowedTools: stage.tools,
         maxOutputTokens: 4096, // Budget leash wiring lands in T8; per-session cap for now.
         ...(workspaceRoot ? { workspaceRoot } : {}),
+        ...(stage.provider ? { provider: stage.provider } : {}),
+        ...(stage.model ? { model: stage.model } : {}),
       };
       const result = await this.opts.runner.runSession(sessionOptions);
       this.approveNoteByRun.delete(runId);
@@ -491,15 +493,20 @@ export class RunEngine {
       // the declared source path/URL and compares against the recorded hash.
       const declared = parseFrontmatterProvenance(artifact.content);
       if (!declared) return { reason: `${artifact.path}: entry lacks source/source_hash frontmatter`, conflict: false };
+      // Web sources (http/https) verify against the fetch-time snapshot hash —
+      // the snapshot isn't on disk. Local sources hash-verify against the file.
+      const isWeb = /^https?:\/\//.test(declared.source);
       const candidate: CommitCandidate = {
         path: artifact.path,
         content: artifact.content,
-        provenance: { kind: "local", path: declared.source, sourceHash: declared.sourceHash },
+        provenance: isWeb
+          ? { kind: "web", url: declared.source, sourceHash: declared.sourceHash }
+          : { kind: "local", path: declared.source, sourceHash: declared.sourceHash },
       };
       // Source content: the original file in the workspace inbox, if present.
-      const sourcePath = join(workspaceRoot, declared.source);
+      const sourcePath = isWeb ? null : join(workspaceRoot, declared.source);
       let sourceContent: string | null = null;
-      if (existsSync(sourcePath)) {
+      if (sourcePath && existsSync(sourcePath)) {
         sourceContent = readFileSync(sourcePath, "utf8");
       }
       const verdict = commitGate(candidate, sourceContent);

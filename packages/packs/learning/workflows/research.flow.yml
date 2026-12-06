@@ -1,0 +1,35 @@
+# research: 主动拓展 → 草稿 → 同门入库(与 ingest 相同的门禁路径,来源类型解耦)。
+name: research
+title: 主题研究
+triggers:
+  manual:
+    inputs:
+      - name: topic
+        type: text
+        label: 研究主题
+stages:
+  - name: explore
+    skill: 学习包·研究:围绕主题用 fetch 工具收集可信来源(每来源记录 URL 与快照哈希)
+    tools:
+      - fetch
+    provider: zai
+    model: glm-5.2
+  - name: draft
+    skill: 学习包·研究:基于来源写带出处的草稿(frontmatter source/source_hash 用 web URL 与快照哈希)
+    tools:
+      - write
+  - name: review
+    skill: 出处审查:检查草稿出处真实性,结构化提出问题与推荐
+    tools: []
+    gate:
+      artifacts:
+        expectedDirs:
+          - wiki
+      ask:
+        question: 这些草稿的出处是否真实可靠?
+  - name: commit
+    skill: 落库:草稿已过审查
+    tools: []
+    gate:
+      command:
+        name: learning/commit

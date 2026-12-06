@@ -11,6 +11,8 @@ import {
 import { AuthStorage } from "@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 import { fauxAssistantMessage, registerFauxProvider, type FauxProviderRegistration } from "@earendil-works/pi-ai/compat";
 import type { Model } from "@earendil-works/pi-ai";
+import * as typebox from "typebox";
+import { fetchWeb } from "./web-fetch.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
@@ -20,10 +22,11 @@ export interface RealPiRunnerOptions {
   /**
    * When set, sessions run against the scripted faux provider (zero real model
    * tokens) with these canned assistant responses, one per prompt. Real
-   * providers (GLM/MiniMax/local) arrive with T8's model wiring; the session
-   * plumbing below is identical.
+   * providers come from providerKeys below (per-Stage provider/model, T11).
    */
   fauxResponses?: string[];
+  /** Provider keys for real-provider sessions (per-Stage model/provider). */
+  providerKeys?: import("./provider-keys.ts").ProviderKeys;
 }
 
 interface ActiveSession {
@@ -47,7 +50,15 @@ export class RealPiRunner implements PiRunner {
     this.options = options;
   }
 
-  async runSession(options: { systemPrompt: string; userMessage: string; allowedTools: string[]; maxOutputTokens: number; workspaceRoot?: string }): Promise<SessionResult> {
+  async runSession(options: {
+    systemPrompt: string;
+    userMessage: string;
+    allowedTools: string[];
+    maxOutputTokens: number;
+    workspaceRoot?: string;
+    provider?: string;
+    model?: string;
+  }): Promise<SessionResult> {
     const { session, cleanup } = await this.createSession(options);
     try {
       const events: SessionEvent[] = [];
@@ -69,7 +80,13 @@ export class RealPiRunner implements PiRunner {
     }
   }
 
-  private async createSession(options: { systemPrompt: string; allowedTools: string[] }): Promise<ActiveSession> {
+  private async createSession(options: {
+    systemPrompt: string;
+    allowedTools: string[];
+    workspaceRoot?: string;
+    provider?: string;
+    model?: string;
+  }): Promise<ActiveSession> {
     // Scratch agentDir: pi requires one even with in-memory sessions; nothing
     // of ours persists there (state lives in capstan's SQLite).
     const agentDir = mkdtempSync(join(tmpdir(), "capstan-pi-"));
@@ -121,13 +138,20 @@ export class RealPiRunner implements PiRunner {
     });
     await resourceLoader.reload();
 
+    // Custom tools (T11): `fetch` is physically registered only for stages
+    // that whitelist it — the boundary stays mechanical.
+    const customTools = options.allowedTools.includes("fetch")
+      ? [createFetchTool(options.workspaceRoot ?? agentDir)]
+      : [];
+
     const { session } = await createAgentSession({
-      cwd: agentDir,
+      cwd: options.workspaceRoot ?? agentDir,
       agentDir,
       model,
       modelRuntime,
       // Physical tool boundary (user story 5): only whitelisted tools registered.
       tools: options.allowedTools,
+      customTools,
       sessionManager: SessionManager.inMemory(agentDir),
       settingsManager: SettingsManager.inMemory(),
       resourceLoader,
@@ -141,6 +165,40 @@ export class RealPiRunner implements PiRunner {
       },
     };
   }
+}
+
+/**
+ * TypeBox schema + execute for the fetch tool (web sources, user story 42).
+ * Physically registered only for stages whose whitelist names `fetch`.
+ */
+function createFetchTool(_cwd: string): import("@earendil-works/pi-coding-agent").ToolDefinition {
+  const { Type } = typebox;
+  return {
+    name: "fetch",
+    label: "Fetch web page",
+    description: "Fetch an https:// URL, return its readable text plus a snapshot hash for provenance.",
+    promptSnippet: "Fetch web pages (https only) with snapshot hashes for citations",
+    parameters: Type.Object({ url: Type.String({ description: "The https:// URL to fetch" }) }),
+    async execute(_toolCallId: string, params: { url: string }) {
+      try {
+        const result = await fetchWeb(params.url);
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text" as const,
+              text: `url: ${result.url}\nsnapshot_hash: ${result.snapshotHash}\n\n${result.content.slice(0, 20_000)}`,
+            },
+          ],
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: `fetch failed: ${error instanceof Error ? error.message : String(error)}` }],
+        };
+      }
+    },
+  } as unknown as import("@earendil-works/pi-coding-agent").ToolDefinition;
 }
 
 function mapSessionEvent(event: unknown): SessionEvent | null {
