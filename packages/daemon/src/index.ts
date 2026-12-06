@@ -3,6 +3,9 @@ export { serve, type ServeOptions } from "./serve.ts";
 export { status } from "./status.ts";
 export { TokenAuth } from "./auth.ts";
 export { stateDir } from "./state-dir.ts";
+export { Store, type PackRow, type WorkspaceRow } from "./store.ts";
+export { discoverPacks, parsePackYml, type DiscoveredPack, type PackManifest } from "./packs.ts";
+export { installPack, gitCommitAll, type InstallResult } from "./install.ts";
 export { FakePiRunner, type ScriptedScenario } from "./fake-pi-runner.ts";
 export {
   parseJsonl,

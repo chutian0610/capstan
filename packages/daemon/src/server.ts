@@ -1,8 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { TokenAuth } from "./auth.ts";
 import { debugRoutes } from "./debug-routes.ts";
+import { installPack } from "./install.ts";
 import type { PiRunner } from "./pi-runner.ts";
+import { discoverPacks } from "./packs.ts";
 import { matchRoute, sendJson, type Route } from "./router.ts";
+import type { Store, WorkspaceRow } from "./store.ts";
 
 export interface DaemonOptions {
   host?: string;
@@ -10,6 +15,11 @@ export interface DaemonOptions {
   /** Fixed token (tests); random shared token when omitted. */
   token?: string;
   stateRoot?: string;
+  /** Directory containing packs (defaults to the vendored packs dir). */
+  packsRoot?: string;
+  /** Root under which workspace instances are created (defaults <stateRoot>/workspaces). */
+  workspacesRoot?: string;
+  store: Store;
   runner: PiRunner;
 }
 
@@ -24,15 +34,21 @@ export interface StartedDaemon {
 }
 
 /**
- * The daemon — single process, single writer (GLOSSARY: Daemon). T1 skeleton:
- * token auth + debug pi-session surface. Engine/scheduler/asset lib land in T2+.
+ * The daemon — single process, single writer (GLOSSARY: Daemon). T2 adds pack
+ * discovery + workspace instantiation; engine lands in T3.
  */
 export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon> {
   const host = options.host ?? "0.0.0.0";
   const port = options.port ?? 0; // 0 = OS-assigned; `serve` passes a fixed default.
   const auth = new TokenAuth(options.token);
 
-  const routes: Route[] = [...debugRoutes(options.runner), ...systemRoutes()];
+  const packsRoot = options.packsRoot ?? defaultPacksRoot();
+  const workspacesRoot = options.workspacesRoot ?? join(options.stateRoot ?? defaultStateRoot(), "workspaces");
+  const routes: Route[] = [
+    ...debugRoutes(options.runner),
+    ...systemRoutes(),
+    ...packRoutes(options.store, packsRoot, workspacesRoot),
+  ];
 
   const server = createServer((req, res) => {
     void handle(routes, auth, req, res);
@@ -60,8 +76,65 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
+        options.store.close();
       }),
   };
+}
+
+function packRoutes(store: Store, packsRoot: string, workspacesRoot: string): Route[] {
+  return [
+    {
+      // Console "packs" view: discovered packs with installed state (user story 48).
+      method: "GET",
+      pattern: "/packs",
+      handler: async (_req, res) => {
+        const discovered = discoverPacks(packsRoot);
+        sendJson(res, 200, {
+          packs: discovered.map((p) => {
+            const row = store.getPack(p.manifest.name);
+            const ws = row ? store.getWorkspaceByPack(row.id) : undefined;
+            return {
+              name: p.manifest.name,
+              title: p.manifest.title,
+              version: p.manifest.version,
+              installed: ws !== undefined,
+              workspace: ws ? workspaceJson(ws) : null,
+            };
+          }),
+        });
+      },
+    },
+    {
+      // Install: instantiate the workspace (T2 acceptance).
+      method: "POST",
+      pattern: "/packs/:name/install",
+      handler: async (_req, res, params) => {
+        const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === params.name);
+        if (!pack) {
+          sendJson(res, 404, { error: `pack not found: ${params.name}` });
+          return;
+        }
+        const result = installPack(store, pack, resolve(workspacesRoot));
+        const ws = store.getWorkspace(result.workspaceId)!;
+        sendJson(res, result.created ? 201 : 200, {
+          installed: true,
+          created: result.created,
+          workspace: workspaceJson(ws),
+        });
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/workspaces",
+      handler: async (_req, res) => {
+        sendJson(res, 200, { workspaces: store.listWorkspaces().map(workspaceJson) });
+      },
+    },
+  ];
+}
+
+function workspaceJson(ws: WorkspaceRow) {
+  return { id: ws.id, packId: ws.packId, root: ws.root, createdAt: ws.createdAt };
 }
 
 function systemRoutes(): Route[] {
@@ -82,11 +155,11 @@ const PUBLIC_PATHS = new Set(["/healthz"]);
 async function handle(routes: Route[], auth: TokenAuth, req: IncomingMessage, res: ServerResponse): Promise<void> {
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
-    const matched = matchRoute(routes, req.method ?? "GET", url.pathname);
     const isPublic = PUBLIC_PATHS.has(url.pathname);
     // Auth before 404: unauthenticated callers must not be able to enumerate
     // routes. Only the liveness probe is public.
     if (!isPublic && !auth.check(req, res)) return;
+    const matched = matchRoute(routes, req.method ?? "GET", url.pathname);
     if (!matched) {
       sendJson(res, 404, { error: `no route for ${req.method} ${url.pathname}` });
       return;
@@ -99,4 +172,15 @@ async function handle(routes: Route[], auth: TokenAuth, req: IncomingMessage, re
       res.end();
     }
   }
+}
+
+function defaultPacksRoot(): string {
+  // Vendored packs live at <monorepo>/packages/packs; resolve from this module
+  // (src → daemon → packages → packs).
+  const here = dirname(fileURLToPath(import.meta.url));
+  return resolve(here, "../../packs");
+}
+
+function defaultStateRoot(): string {
+  return join(process.env.HOME ?? "~", ".capstan");
 }

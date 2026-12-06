@@ -1,0 +1,11 @@
+# ingest: 喂文档 → 提炼 → 出处审查 → 入库
+# Skeleton for T2 (pack install); stages gain gates in T4-T6, watch trigger in T7.
+name: ingest
+title: 知识录入
+triggers:
+  manual:
+    inputs:
+      files:
+        type: multi-file
+        label: 选择要录入的文档
+stages: []

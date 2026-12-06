@@ -6,6 +6,7 @@ import { test, after } from "node:test";
 import { request } from "node:http";
 import { FakePiRunner } from "../src/fake-pi-runner.ts";
 import { serve } from "../src/serve.ts";
+import { Store } from "../src/store.ts";
 import type { StartedDaemon } from "../src/server.ts";
 
 const scenarioJsonl = [
@@ -101,7 +102,8 @@ test("debug pi-session endpoint replays scripted JSONL round-trip", async () => 
   const stateRoot = mkdtempSync(join(tmpdir(), "capstan-test-"));
   const runner = new FakePiRunner([{ jsonl: scenarioJsonl }]);
   const { startDaemon } = await import("../src/server.ts");
-  const started = await startDaemon({ stateRoot, runner });
+  const store = new Store(join(stateRoot, "state.db"));
+  const started = await startDaemon({ stateRoot, runner, store });
   daemons.push(started);
   const res = await httpRequest(
     started,
