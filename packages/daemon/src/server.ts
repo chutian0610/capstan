@@ -13,6 +13,7 @@ import { WatchTrigger } from "./watch-trigger.ts";
 import { ScheduleTrigger, flowSchedule } from "./schedule-trigger.ts";
 import { applyGrade, frontmatterFor, parseReviewFrontmatter, NEW_CARD, type Grade } from "./sm2.ts";
 import { SseHub } from "./sse.ts";
+import { sendConsole } from "./console.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
 import type { RunRow, Store, WorkspaceRow } from "./store.ts";
 
@@ -567,6 +568,13 @@ async function handle(
 ): Promise<void> {
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
+    // The console page shell at GET /: static HTML with no data. Every API
+    // call (including SSE) still requires the shared token — the shell alone
+    // leaks nothing, and browsers hitting the bare URL get a usable page.
+    if (url.pathname === "/" && (req.method === "GET" || req.method === "HEAD")) {
+      sendConsole(res);
+      return;
+    }
     if (sse && url.pathname === "/events" && (req.method ?? "GET") === "GET") {
       // SSE is auth-protected like every other route (except healthz).
       if (!auth.check(req, res)) return;

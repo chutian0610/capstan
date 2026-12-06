@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>capstan 控制台</title>
+<style>
+  :root {
+    --bg: #101418; --panel: #1a2027; --border: #2a323c; --text: #d7dde4;
+    --muted: #8b98a5; --accent: #4da3ff; --ok: #3fb96f; --warn: #e0a93e;
+    --err: #e05b5b; --parked: #c58cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 16px; margin: 0; }
+  header .live { font-size: 12px; color: var(--muted); }
+  header .live.on { color: var(--ok); }
+  nav { display: flex; gap: 4px; margin-left: auto; }
+  nav button { background: none; border: 1px solid transparent; color: var(--muted);
+    padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  nav button.active { color: var(--text); border-color: var(--border); background: var(--bg); }
+  nav button .badge { display: inline-block; min-width: 18px; padding: 0 5px;
+    border-radius: 9px; background: var(--parked); color: #14101a;
+    font-size: 11px; font-weight: 600; margin-left: 4px; }
+  main { padding: 16px; max-width: 1100px; margin: 0 auto; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  .card h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 8px;
+    border-bottom: 1px solid var(--border); }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  .status { display: inline-block; padding: 1px 8px; border-radius: 9px;
+    font-size: 12px; font-weight: 600; }
+  .status.running { background: #1c3550; color: var(--accent); }
+  .status.queued { background: #263242; color: var(--muted); }
+  .status.completed { background: #173527; color: var(--ok); }
+  .status.parked { background: #2d2340; color: var(--parked); }
+  .status.failed, .status.rejected { background: #3d2020; color: var(--err); }
+  .status.cancelled, .status.interrupted { background: #3a3324; color: var(--warn); }
+  button.act { background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  button.act:hover { border-color: var(--accent); color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1620; font-weight: 600; }
+  button.danger:hover { border-color: var(--err); color: var(--err); }
+  input, select, textarea { background: var(--bg); border: 1px solid var(--border);
+    color: var(--text); padding: 6px 10px; border-radius: 6px; font: inherit; }
+  textarea { width: 100%; min-height: 60px; resize: vertical; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  pre { background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; overflow: auto; max-height: 300px; font-size: 12px; white-space: pre-wrap; }
+  .stages { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+  .stage { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--border);
+    font-size: 12px; color: var(--muted); }
+  .stage.running { color: var(--accent); border-color: var(--accent); }
+  .stage.completed { color: var(--ok); border-color: var(--ok); }
+  .stage.parked, .stage.failed, .stage.interrupted { color: var(--err); border-color: var(--err); }
+  .empty { color: var(--muted); text-align: center; padding: 24px 0; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  form label { display: block; margin: 8px 0 2px; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚓ capstan</h1>
+  <span class="live" id="live">连接中…</span>
+  <nav>
+    <button data-view="pending" id="nav-pending">待审<span class="badge" id="badge-pending" hidden>0</span></button>
+    <button data-view="runs">Run</button>
+    <button data-view="packs">包</button>
+    <button data-view="schedule">定时</button>
+  </nav>
+</header>
+<main id="main"></main>
+
+<script type="module">
+const token = new URLSearchParams(location.search).get("token") ?? "";
+const $main = document.getElementById("main");
+const $live = document.getElementById("live");
+let view = "pending";
+const cache = { packs: [], runs: [], pending: [], schedules: [] };
+
+// ---- API helpers: token via query string (shared-token URL, spec §网络绑定) ----
+async function api(path, options = {}) {
+  const sep = path.includes("?") ? "&" : "?";
+  const res = await fetch(`${path}${sep}token=${encodeURIComponent(token)}`, {
+    headers: { "content-type": "application/json" },
+    ...options,
+  });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+// ---- SSE:实时状态(run/stage 转变即刷新当前视图) ----
+// pending 视图不自动重渲染:用户逐卡作答时,全量重绘会替换正在编辑的卡片
+// (竞态丢点击)。待审列表的更新由作答后的乐观移除 + 切视图时刷新完成。
+function connectSse() {
+  const es = new EventSource(`/events?token=${encodeURIComponent(token)}`);
+  es.addEventListener("hello", () => { $live.textContent = "● 实时"; $live.classList.add("on"); });
+  es.addEventListener("run", () => {
+    if (view !== "pending") refresh();
+    else {
+      // 只更新角标与数据缓存,不动正在作答的卡片 DOM。
+      api("/pending").then((p) => {
+        cache.pending = p.pending;
+        const badge = document.getElementById("badge-pending");
+        badge.hidden = cache.pending.length === 0;
+        badge.textContent = cache.pending.length;
+      }).catch(() => {});
+    }
+  });
+  es.onerror = () => { $live.textContent = "○ 重连中…"; $live.classList.remove("on"); };
+}
+
+async function refresh() {
+  try {
+    const [packs, runs, pending] = await Promise.all([api("/packs"), api("/runs"), api("/pending")]);
+    cache.packs = packs.packs;
+    cache.runs = runs.runs;
+    cache.pending = pending.pending;
+    renderScheduleFromFlows();
+    render();
+  } catch (e) {
+    $main.innerHTML = `<div class="card"><div class="empty">加载失败:${e.message}</div></div>`;
+  }
+}
+
+// ---- 视图:待审(首页角标 + Parked 待办列表,spec §无人值守通知) ----
+function renderPending() {
+  const p = cache.pending;
+  if (p.length === 0) { return `<div class="card"><div class="empty">没有待审卡点 — 引擎在推进,人有空再看。</div></div>`; }
+  return p.map((g) => `
+    <div class="card" data-gate="${g.gateId}" data-run="${g.runId}">
+      <div class="row"><strong>Run #${g.runId}</strong><span class="muted">${g.flowName}</span>
+        <span class="muted">stage: ${g.stageIndex}</span><span class="grow"></span>
+        <span class="muted">${g.createdAt?.slice(0, 16).replace("T", " ") ?? ""}</span></div>
+      <p style="margin: 8px 0">${esc(g.question)}
+        ${g.recommended ? `<span class="muted">(推荐:${esc(g.recommended)})</span>` : `<span class="status failed">needs-human</span>`}</p>
+      <div class="row">
+        <textarea placeholder="修改备注(可选,注入下一 Stage)" data-note></textarea>
+        <button class="act primary" data-decide="approve">批准</button>
+        <button class="act danger" data-decide="reject">驳回</button>
+      </div>
+    </div>`).join("");
+}
+
+// ---- 视图:Run(列表 + 详情展开:stage 链、门、预算、操作) ----
+function renderRuns() {
+  if (cache.runs.length === 0) return `<div class="card"><div class="empty">还没有 Run。到「包」视图发起一个。</div></div>`;
+  const rows = [...cache.runs].reverse().map((r) => `
+    <tr data-run="${r.id}">
+      <td class="mono">#${r.id}</td>
+      <td>${esc(r.flowName)}</td>
+      <td><span class="status ${r.status}">${r.status}</span></td>
+      <td>${r.parkedReason ? `<span class="muted">${esc(r.parkedReason)}</span>` : ""}</td>
+      <td class="mono muted">${fmtTokens(r)}</td>
+      <td class="muted">${(r.createdAt ?? "").slice(5, 16).replace("T", " ")}</td>
+      <td>
+        <button class="act" data-detail="${r.id}">详情</button>
+        ${!isTerminal(r.status) ? `<button class="act danger" data-cancel="${r.id}">取消</button>` : ""}
+        ${r.status === "parked" ? `<button class="act" data-resume="${r.id}">续跑</button>` : ""}
+      </td>
+    </tr>`).join("");
+  return `<div class="card"><h2>Run</h2><table>
+    <tr><th>#</th><th>flow</th><th>状态</th><th>卡点</th><th>token</th><th>创建</th><th></th></tr>
+    ${rows}</table></div><div id="run-detail"></div>`;
+}
+
+async function showRunDetail(runId) {
+  const box = document.getElementById("run-detail");
+  const run = await api(`/runs/${runId}`);
+  const snap = run.flowSnapshot;
+  box.innerHTML = `
+    <div class="card">
+      <h2>Run #${run.id} — ${esc(run.flowName)} <span class="status ${run.status}">${run.status}</span></h2>
+      <div class="stages">${snap.stages.map((s, i) => {
+        const row = run.stages.find((x) => x.stageIndex === i);
+        return `<span class="stage ${row?.status ?? ""}" title="${row?.lastGateReason ?? ""}">${s.name}${row ? `·${row.status}` : ""}</span>`;
+      }).join("")}</div>
+      ${run.parkedReason ? `<p><span class="status parked">Parked</span> ${esc(run.parkedReason)}</p>` : ""}
+      <details><summary>输入</summary><pre>${esc(JSON.stringify(run.inputs, null, 2))}</pre></details>
+      <details><summary>stage 记录(attempts / 门原因)</summary><pre>${esc(JSON.stringify(run.stages, null, 2))}</pre></details>
+      ${run.askGates?.length ? `<details><summary>ask 门(${run.askGates.length})</summary><pre>${esc(JSON.stringify(run.askGates, null, 2))}</pre></details>` : ""}
+      <div class="row" style="margin-top:8px">
+        <span class="muted">workspace #${run.workspaceId}</span>
+        <button class="act" data-assets="${run.workspaceId}">资产索引</button>
+        <div id="assets-box" class="grow"></div>
+      </div>
+    </div>`;
+}
+
+// ---- 视图:包(安装 + entry flow 表单发起) ----
+function renderPacks() {
+  return cache.packs.map((p) => `
+    <div class="card" data-pack="${esc(p.name)}">
+      <div class="row">
+        <strong>${esc(p.title)}</strong><span class="muted mono">${esc(p.name)}@${esc(p.version)}</span>
+        <span class="grow"></span>
+        ${p.installed
+          ? `<span class="muted">workspace #${p.workspace.id}</span>`
+          : `<button class="act primary" data-install="${esc(p.name)}">安装</button>`}
+      </div>
+      ${p.installed ? `<div id="flows-${esc(p.name)}" style="margin-top:10px"></div>` : ""}
+    </div>`).join("");
+}
+
+async function loadFlows(packName) {
+  const box = document.getElementById(`flows-${packName}`);
+  if (!box) return;
+  const { flows } = await api(`/packs/${packName}/flows`);
+  box.innerHTML = flows.map((f) => `
+    <div style="border-top:1px solid var(--border);padding-top:8px;margin-top:8px">
+      <div class="row"><strong>${esc(f.title)}</strong><span class="muted mono">${esc(f.name)}</span>
+        <span class="muted">${f.stages.join(" → ")}</span></div>
+      <form data-startflow="${esc(packName)}" data-flow="${esc(f.name)}" class="row" style="margin-top:6px">
+        ${(f.manualInputs ?? []).map((inp) => `
+          <label>${esc(inp.label ?? inp.name)}
+            ${inp.type === "multi-file" || inp.type === "files"
+              ? `<input name="${esc(inp.name)}" type="text" placeholder="逗号分隔路径(inbox/a.md,…)">`
+              : `<input name="${esc(inp.name)}" type="text">`}
+          </label>`).join("")}
+        <button class="act primary" type="submit">发起 Run</button>
+      </form>
+    </div>`).join("");
+}
+
+// ---- 视图:定时(entry flow 的 schedule cron) ----
+let schedules = [];
+function renderScheduleFromFlows() {
+  // GET /packs/:name/flows 不含 trigger 明细;从缓存的 flow 列表读取不可行,
+  // v1 页面从 run snapshot 无法拿到 cron —— 直接读包 flows,标出有 schedule 的。
+  schedules = [];
+  for (const p of cache.packs) {
+    if (!p.installed) continue;
+    schedules.push({ pack: p.name, note: "entry flow 的 schedule 由 daemon 启动时挂载(cron 见包 YML)" });
+  }
+}
+function renderSchedule() {
+  if (schedules.length === 0) return `<div class="card"><div class="empty">没有已安装的包。</div></div>`;
+  return `<div class="card"><h2>定时触发</h2>${schedules.map((s) => `
+    <div class="row"><strong>${esc(s.pack)}</strong><span class="muted">${esc(s.note)}</span></div>`).join("")}
+  <p class="muted">到期 Run 由引擎发起;ask 门照常 Parked 到这里。cron 语法见各包 workflows/*.flow.yml。</p></div>`;
+}
+
+// ---- 渲染与事件 ----
+function isTerminal(status) {
+  return ["completed", "failed", "rejected", "cancelled"].includes(status);
+}
+function fmtTokens(r) {
+  const t = (r.inputTokens ?? 0) + (r.outputTokens ?? 0);
+  return t > 0 ? `${(t / 1000).toFixed(1)}k` : "—";
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function render() {
+  const badge = document.getElementById("badge-pending");
+  badge.hidden = cache.pending.length === 0;
+  badge.textContent = cache.pending.length;
+  document.querySelectorAll("nav button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === view || (view === "pending" && b.id === "nav-pending"));
+  });
+  if (view === "pending") $main.innerHTML = renderPending();
+  else if (view === "runs") $main.innerHTML = renderRuns();
+  else if (view === "packs") { $main.innerHTML = renderPacks(); cache.packs.filter((p) => p.installed).forEach((p) => loadFlows(p.name)); }
+  else if (view === "schedule") $main.innerHTML = renderSchedule();
+}
+
+document.querySelectorAll("nav button").forEach((b) => {
+  b.addEventListener("click", () => { view = b.dataset.view; render(); });
+});
+
+$main.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  try {
+    if (btn.dataset.decide) {
+      const card = btn.closest("[data-gate]");
+      const note = card.querySelector("[data-note]")?.value?.trim() || undefined;
+      await api(`/runs/${card.dataset.run}/ask`, {
+        method: "POST", body: JSON.stringify({ decision: btn.dataset.decide, note }),
+      });
+      // 乐观移除这张卡:SSE 随后的全量刷新会补齐权威状态;先移除避免
+      // 重渲染竞态下重复提交同一门(引擎对重复答案 409,页面不会静默丢)。
+      card.remove();
+      if (!document.querySelector("[data-gate]")) render();
+    } else if (btn.dataset.detail) {
+      await showRunDetail(Number(btn.dataset.detail));
+    } else if (btn.dataset.cancel) {
+      await api(`/runs/${btn.dataset.cancel}/cancel`, { method: "POST", body: "{}" });
+      refresh();
+    } else if (btn.dataset.resume) {
+      await api(`/runs/${btn.dataset.resume}/resume`, { method: "POST", body: "{}" });
+      refresh();
+    } else if (btn.dataset.install) {
+      await api(`/packs/${btn.dataset.install}/install`, { method: "POST", body: "{}" });
+      refresh();
+    } else if (btn.dataset.assets) {
+      const { assets } = await api(`/workspaces/${btn.dataset.assets}/assets`);
+      document.getElementById("assets-box").innerHTML = assets.length
+        ? `<pre>${esc(assets.map((a) => `${a.path}  ${a.fingerprint}`).join("\n"))}</pre>`
+        : `<span class="muted">暂无资产</span>`;
+    }
+  } catch (err) { alert(err.message); }
+});
+
+$main.addEventListener("submit", async (e) => {
+  const form = e.target.closest("form[data-startflow]");
+  if (!form) return;
+  e.preventDefault();
+  const pack = form.dataset.startflow;
+  const packs = await api("/packs");
+  const ws = packs.packs.find((p) => p.name === pack)?.workspace;
+  if (!ws) { alert("包未安装"); return; }
+  const inputs = {};
+  new FormData(form).forEach((v, k) => {
+    if (typeof v === "string" && v.trim()) {
+      inputs[k] = k === "files" ? v.split(",").map((s) => s.trim()).filter(Boolean) : v.trim();
+    }
+  });
+  try {
+    const res = await fetch(`/packs/${pack}/flows/${form.dataset.flow}/runs?token=${encodeURIComponent(token)}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workspaceId: ws.id, inputs }),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    view = "runs";
+    await refresh();
+  } catch (err) { alert(err.message); }
+});
+
+connectSse();
+await refresh();
+</script>
+</body>
+</html>
