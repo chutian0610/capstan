@@ -1,3 +1,22 @@
 packages:
   - packages/*
   - packages/packs/*
+  - vendor
+  - vendor/packages/*
+
+# vendor 内各包以精确版本号(1.8.0)互相依赖而非 workspace: 协议(上游 npm workspaces 原样),
+# 需开启按版本匹配链接本地 workspace 包,否则 pnpm 会从 registry 拉 published 版本
+linkWorkspacePackages: true
+
+# pi-ai 源码直接 import @smithy/types(上游 npm workspaces 靠提升隐式可见;
+# 它是 @aws-sdk/client-bedrock-runtime 的传递依赖,此处为 pnpm 补显式声明,不改 vendor 代码)
+packageExtensions:
+  "@earendil-works/pi-ai@*":
+    "@smithy/types": "*"
+
+# vendored pi 的传递依赖的安装脚本不影响构建/运行,显式跳过(pnpm 默认拦截 postinstall)
+allowBuilds:
+  canvas: false
+  esbuild: false
+  protobufjs: false
+

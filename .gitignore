@@ -7,3 +7,15 @@ dist/
 state.db
 state.db-*
 .DS_Store
+
+# Vendored pi (earendil-works/pi @ v1.8.0) build artifacts
+vendor/packages/*/dist/
+vendor/packages/*/dist-chrome/
+vendor/packages/*/dist-firefox/
+vendor/packages/*/binaries/
+vendor/packages/ai/src/providers/data/
+vendor/packages/ai/src/providers/.model-generation-*/
+vendor/.artifacts/
+vendor/packages/*/.artifacts/
+vendor/packages/*/coverage/
+vendor/packages/*/.npm/
