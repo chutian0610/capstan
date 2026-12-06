@@ -240,3 +240,62 @@ test("schema gate: bad artifact retries then parks with schema reason", async ()
   const parked = await waitForRunStatus(daemon, started.json.runId, ["parked"]);
   assert.match(parked.parkedReason, /source/);
 });
+
+test("review/commit stage with no session output audits the files on disk (real-model shape)", async () => {
+  // A stage that produces nothing itself (tools: []) but gates on artifacts:
+  // upstream files already in the expectedDirs stand as the candidates — the
+  // real-model shape (edit in place, don't re-emit content).
+  const gateYml = [
+    "name: one",
+    "title: One",
+    "triggers:",
+    "  manual:",
+    "    inputs:",
+    "stages:",
+    "  - name: review",
+    "    skill: review what upstream wrote",
+    "    tools: []",
+    "    gate:",
+    "      artifacts:",
+    "        expectedDirs:",
+    "          - wiki",
+  ].join("\n");
+  const runner = new FakePiRunner([{ jsonl: emptySuccessJsonl() }]);
+  const { daemon, workspaceId } = await startDaemonWithGatedFlow(gateYml, runner);
+  // Seed the upstream artifact directly on disk (as the producing stage left it).
+  const packs = await httpJson(daemon, "GET", "/packs");
+  const wsRoot = packs.json.packs.find((p: { name: string }) => p.name === "gated").workspace.root;
+  mkdirSync(join(wsRoot, "wiki"), { recursive: true });
+  writeFileSync(join(wsRoot, "wiki", "entry.json"), JSON.stringify({ title: "t", source: "s" }));
+
+  const started = await httpJson(daemon, "POST", "/packs/gated/flows/one/runs", { workspaceId, inputs: {} });
+  const run = await waitForRunStatus(daemon, started.json.runId, ["completed"]);
+  assert.equal(run.stages[0].status, "completed", "disk-backed artifacts pass the gate");
+  assert.equal(run.stages[0].attempts, 1);
+});
+
+test("empty workspace + empty session still parks (backfill does not mask real absence)", async () => {
+  const gateYml = [
+    "name: one",
+    "title: One",
+    "triggers:",
+    "  manual:",
+    "    inputs:",
+    "stages:",
+    "  - name: review",
+    "    skill: review what upstream wrote",
+    "    tools: []",
+    "    gate:",
+    "      artifacts:",
+    "        expectedDirs:",
+    "          - wiki",
+  ].join("\n");
+  const { daemon, workspaceId, runner } = await startDaemonWithGatedFlow(
+    gateYml,
+    new FakePiRunner([{}, {}, {}].map(() => ({ jsonl: emptySuccessJsonl() }))),
+  );
+  void runner;
+  const started = await httpJson(daemon, "POST", "/packs/gated/flows/one/runs", { workspaceId, inputs: {} });
+  const parked = await waitForRunStatus(daemon, started.json.runId, ["parked"]);
+  assert.match(parked.parkedReason, /no artifacts produced/);
+});

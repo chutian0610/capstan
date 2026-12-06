@@ -1,5 +1,8 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { FakePiRunner } from "./fake-pi-runner.ts";
 import { RealPiRunner } from "./pi-runner-real.ts";
+import { loadProviderKeys } from "./provider-keys.ts";
 import { stateDir } from "./state-dir.ts";
 import { Store } from "./store.ts";
 import { startDaemon, type StartedDaemon } from "./server.ts";
@@ -20,12 +23,49 @@ export interface ServeOptions {
   token?: string;
 }
 
+/**
+ * Custom OpenAI-compatible gateways (LAN endpoints, ollama, …) not in pi's
+ * built-in catalog: provider name → base URL, from `<stateRoot>/gateways.json`
+ * or the CAPSTAN_GATEWAYS env var ("name=url,name=url"). Keys live in
+ * providers.json / env as usual; URLs are not secrets.
+ */
+function loadCustomGateways(stateRoot: string): Record<string, string> {
+  const path = join(stateRoot, "gateways.json");
+  if (existsSync(path)) {
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
+      return Object.fromEntries(Object.entries(parsed).filter(([, v]) => typeof v === "string" && v.length > 0));
+    } catch {
+      // Malformed file: fall through to env.
+    }
+  }
+  const raw = process.env.CAPSTAN_GATEWAYS;
+  if (!raw) return {};
+  const gateways: Record<string, string> = {};
+  for (const pair of raw.split(",")) {
+    const [name, url] = pair.split("=", 2);
+    if (name && url) gateways[name.trim()] = url.trim();
+  }
+  return gateways;
+}
+
 /** `capstan serve` — start the daemon and print the token-embedded console URL. */
 export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> {
   const dir = stateDir(options.stateRoot);
   const token = options.token ?? dir.readSharedToken();
   const store = new Store(dir.dbPath);
-  const runner = options.runner ?? (options.fakeRunner ? new FakePiRunner() : new RealPiRunner({ fauxResponses: ["(capstan: no model wired yet; faux default until T8)"] }));
+  // Provider keys (~/.capstan/providers.json or env): Stages naming a
+  // provider/model run against the real model when a key exists; otherwise
+  // the runner falls back to the scripted faux provider. Custom gateways
+  // (gateways.json / CAPSTAN_GATEWAYS) extend pi's built-in catalog the same
+  // official models.json way.
+  const runner = options.runner ?? (options.fakeRunner
+    ? new FakePiRunner()
+    : new RealPiRunner({
+        providerKeys: loadProviderKeys(dir.root),
+        customGateways: loadCustomGateways(dir.root),
+        fauxResponses: ["(capstan: no provider key on file; faux fallback)"],
+      }));
   const started = await startDaemon({
     host: "0.0.0.0",
     port: options.port,

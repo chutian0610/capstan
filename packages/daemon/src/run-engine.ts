@@ -3,7 +3,8 @@ import type { FlowDefinition, FlowStage } from "./flow.ts";
 import { commitGate, externalEditConflict, hashLocalFile, type CommitCandidate } from "./provenance.ts";
 import { gitCommitAll } from "./install.ts";
 import { dailyCapVerdict, dayKey, runBudgetVerdict, truncateForInjection, DEFAULT_BUDGET, type BudgetConfig } from "./budget.ts";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import type { PiRunner, SessionOptions } from "./pi-runner.ts";
 import type { Store } from "./store.ts";
@@ -434,9 +435,16 @@ export class RunEngine {
         return "parked";
       }
 
-      // Gate verdict (engine decides, not the model — spec §2).
+      // Gate verdict (engine decides, not the model — spec §2). Session
+      // artifacts are the primary evidence; for review/commit stages that
+      // produce nothing themselves (tools: []), the artifacts on disk in the
+      // expectedDirs backfill the evidence (ADR: assets live on the fs — a
+      // real model edits files in place instead of re-emitting content).
+      const candidates: ArtifactCandidate[] = result.artifacts.length > 0
+        ? (result.artifacts as ArtifactCandidate[])
+        : backfillFromDisk(workspaceRoot, stage.gate);
       const verdict = stage.gate
-        ? artifactsGate(result.artifacts as ArtifactCandidate[], parseArtifactsGate(stage.gate))
+        ? artifactsGate(candidates, parseArtifactsGate(stage.gate))
         : ({ decision: "pass" } as GateVerdict);
       if (verdict.decision === "pass") {
         // Command gate (T6): the TS escape hatch. learning/commit checks
@@ -459,7 +467,7 @@ export class RunEngine {
           // commit (archive external knowledge) demands provenance; publish
           // (land your own writing) does not — provenance is intrinsic.
           const requireProvenance = name.endsWith("/commit");
-          const commitOutcome = this.runCommitGate(runId, workspaceRoot, result.artifacts, { requireProvenance });
+          const commitOutcome = this.runCommitGate(runId, workspaceRoot, candidates, { requireProvenance });
           if (commitOutcome !== "pass") {
             // External-edit conflicts park immediately: retrying can't help —
             // the user must decide (user story 37-38).
@@ -615,6 +623,54 @@ function parseArtifactsGate(gate: unknown): Parameters<typeof artifactsGate>[1] 
   // Schema: v1 accepts a typebox JSON schema object verbatim.
   if (g?.artifacts?.schema) config.schema = g.artifacts.schema as Parameters<typeof artifactsGate>[1]["schema"];
   return config;
+}
+
+/**
+ * When a stage session produced nothing but the gate expects artifacts, the
+ * files already in the workspace stand as the candidates (review / commit
+ * stages audit upstream output; they don't re-emit it). Two sources:
+ * 1. The gate's expectedDirs (artifacts-gate audit shape), or
+ * 2. git's uncommitted changes (commit/publish gates without expectedDirs) —
+ *    everything since the last commit is exactly what this run (or the human
+ *    in between) produced, and the commit gate itself re-commits the tree.
+ */
+function backfillFromDisk(workspaceRoot: string | undefined, gate: unknown): ArtifactCandidate[] {
+  if (!workspaceRoot) return [];
+  const expectedDirs = (gate as { artifacts?: { expectedDirs?: string[] } })?.artifacts?.expectedDirs;
+  if (expectedDirs && expectedDirs.length > 0) {
+    const candidates: ArtifactCandidate[] = [];
+    for (const dir of expectedDirs) {
+      const abs = join(workspaceRoot, dir);
+      if (!existsSync(abs)) continue;
+      for (const entry of readdirSync(abs, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const path = `${dir}/${entry.name}`;
+        candidates.push({ path, content: readFileSync(join(abs, entry.name), "utf8") });
+        if (candidates.length >= 200) return candidates;
+      }
+    }
+    return candidates;
+  }
+  // No expectedDirs (commit/publish shape): git uncommitted changes.
+  return gitUncommittedFiles(workspaceRoot)
+    .slice(0, 200)
+    .map((path) => ({ path, content: readFileSync(join(workspaceRoot, path), "utf8") }))
+    .filter((c) => existsSync(join(workspaceRoot, c.path)));
+}
+
+/** Paths of uncommitted changes (untracked + modified), workspace-relative. */
+function gitUncommittedFiles(root: string): string[] {
+  try {
+    // -uall expands untracked directories to their files (porcelain lists
+    // bare directory names otherwise, which are not readable as files).
+    const out = execFileSync("git", ["status", "--porcelain", "-uall"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return out
+      .split("\n")
+      .map((line) => line.replace(/^..\s+/, "").trim().replace(/^"(.*)"$/, "$1"))
+      .filter((p) => p.length > 0 && !p.endsWith("/"));
+  } catch {
+    return [];
+  }
 }
 
 function renderUserMessage(inputs: Record<string, unknown>, approveNote?: string): string {

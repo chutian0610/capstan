@@ -10,10 +10,11 @@ import {
 // upstream tests.
 import { AuthStorage } from "@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 import { fauxAssistantMessage, registerFauxProvider, type FauxProviderRegistration } from "@earendil-works/pi-ai/compat";
+import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import type { Model } from "@earendil-works/pi-ai";
 import * as typebox from "typebox";
 import { fetchWeb } from "./web-fetch.ts";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import type { PiRunner, SessionEvent, SessionResult } from "./pi-runner.ts";
@@ -21,12 +22,19 @@ import type { PiRunner, SessionEvent, SessionResult } from "./pi-runner.ts";
 export interface RealPiRunnerOptions {
   /**
    * When set, sessions run against the scripted faux provider (zero real model
-   * tokens) with these canned assistant responses, one per prompt. Real
-   * providers come from providerKeys below (per-Stage provider/model, T11).
+   * tokens) with these canned assistant responses, one per prompt. Sessions
+   * whose Stage names a provider/model AND a key exists for it (providerKeys)
+   * run against the real model instead — faux is the no-key fallback.
    */
   fauxResponses?: string[];
   /** Provider keys for real-provider sessions (per-Stage model/provider). */
   providerKeys?: import("./provider-keys.ts").ProviderKeys;
+  /**
+   * Custom OpenAI-compatible gateways not in pi's built-in catalog:
+   * provider name → base URL. Key still comes from providerKeys (interpolated
+   * as "$ENV" into the scratch models.json, never written in plaintext).
+   */
+  customGateways?: Record<string, string>;
 }
 
 interface ActiveSession {
@@ -63,12 +71,16 @@ export class RealPiRunner implements PiRunner {
     try {
       const events: SessionEvent[] = [];
       const artifacts: Array<{ path: string; content: string }> = [];
+      // write-tool args live on tool_execution_start; success on _end. Pair
+      // them by toolCallId so only successful writes become artifacts.
+      const pendingWrites = new Map<string, { path: string; content: string }>();
       session.subscribe((event: unknown) => {
         const mapped = mapSessionEvent(event);
         if (mapped) events.push(mapped);
         // T6: extract artifacts from write-tool calls (the session's file
         // production). Only whitelisted sessions even have write registered.
-        const extracted = extractArtifact(event, options.workspaceRoot);
+        collectWriteArgs(event, pendingWrites);
+        const extracted = extractArtifact(event, options.workspaceRoot, pendingWrites);
         if (extracted) artifacts.push(extracted);
       });
       await session.prompt(options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage);
@@ -90,37 +102,103 @@ export class RealPiRunner implements PiRunner {
     // Scratch agentDir: pi requires one even with in-memory sessions; nothing
     // of ours persists there (state lives in capstan's SQLite).
     const agentDir = mkdtempSync(join(tmpdir(), "capstan-pi-"));
-    const faux = registerFauxProvider();
-    const responses = this.options.fauxResponses ?? [];
-    const canned = responses.length > 0 ? responses[this.fauxIndex % responses.length]! : "ok";
-    this.fauxIndex++;
-    faux.setResponses([fauxAssistantMessage(canned)]);
+
+    // Real-provider path, two layers — both inside pi's official mechanisms:
+    // 1. Builtin providers (zai, minimax-cn, …): the model comes from pi's
+    //    static catalog (getBuiltinModel); the key is injected into an
+    //    in-memory AuthStorage and never touches disk.
+    // 2. Custom gateways (LAN OpenAI-compatible endpoints, ollama, …): declared
+    //    in pi's models.json convention, written into the scratch agentDir with
+    //    "$ENV_NAME" key interpolation — no plaintext key on disk, no private
+    //    capstan protocol.
+    // Anything else falls back to the scripted faux provider (zero real tokens),
+    // the same path all existing tests take.
+    const key = options.provider && options.model
+      ? (this.options.providerKeys?.for(options.provider) ?? null)
+      : null;
+    const builtinModel = options.provider && options.model
+      ? (getBuiltinModel(options.provider as Parameters<typeof getBuiltinModel>[0], options.model) ?? null)
+      : null;
+    const modelsJson = !builtinModel && options.provider && options.model && key
+      ? customGatewayModelsJson(
+          options.provider,
+          options.model,
+          key,
+          this.options.customGateways?.[options.provider],
+        )
+      : null;
+    if (modelsJson) writeFileSync(join(agentDir, "models.json"), modelsJson);
 
     const authStorage = AuthStorage.inMemory();
-    await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+    let faux: FauxProviderRegistration | null = null;
+    let model: Model<string>;
+    if (builtinModel && key && options.provider) {
+      await authStorage.modify(options.provider, async () => ({ type: "api_key", key }));
+      model = builtinModel as unknown as Model<string>;
+    } else if (modelsJson && options.provider && options.model) {
+      // Custom gateway: pi resolves the provider from models.json (config
+      // layer); the key interpolates from the environment at request time.
+      // Placeholder here — replaced by the runtime-composed model below so
+      // pi's defaults (contextWindow/maxTokens) apply.
+      model = {
+        id: options.model,
+        name: options.model,
+        api: "openai-completions",
+        provider: options.provider,
+        baseUrl: this.options.customGateways?.[options.provider] ?? "",
+        reasoning: false,
+        input: ["text"],
+        contextWindow: 128000,
+        maxTokens: 16384,
+      } as unknown as Model<string>;
+    } else {
+      // Faux fallback (no provider/model named, or no key): scripted responses,
+      // zero real tokens. Same fallback path as all existing tests. The faux
+      // api is a global registration; the runtime also needs the provider
+      // config (it is not in the built-in catalog).
+      faux = registerFauxProvider();
+      const responses = this.options.fauxResponses ?? [];
+      const canned = responses.length > 0 ? responses[this.fauxIndex % responses.length]! : "ok";
+      this.fauxIndex++;
+      faux.setResponses([fauxAssistantMessage(canned)]);
+      const fauxModel = faux.getModel();
+      await authStorage.modify(fauxModel.provider, async () => ({ type: "api_key", key: "faux-key" }));
+      model = fauxModel as unknown as Model<string>;
+    }
+
     const modelRuntime = await ModelRuntime.create({
       credentials: authStorage,
       modelsPath: join(agentDir, "models.json"),
+      // Static built-in catalog is complete (baseUrl/api/compat included);
+      // skip the remote-catalog refresh so sessions work fully offline.
+      refreshOnCreate: false,
     });
-    const fauxModel = faux.getModel();
-    modelRuntime.registerProvider(fauxModel.provider, {
-      baseUrl: fauxModel.baseUrl,
-      api: fauxModel.api,
-      models: [
-        {
-          id: fauxModel.id,
-          name: fauxModel.name,
-          api: fauxModel.api,
-          reasoning: fauxModel.reasoning,
-          input: fauxModel.input,
-          cost: fauxModel.cost,
-          contextWindow: fauxModel.contextWindow,
-          maxTokens: fauxModel.maxTokens,
-          baseUrl: fauxModel.baseUrl,
-        },
-      ],
-    });
-    const model = fauxModel as unknown as Model<string>;
+    if (faux) {
+      const fauxModel = faux.getModel();
+      modelRuntime.registerProvider(fauxModel.provider, {
+        baseUrl: fauxModel.baseUrl,
+        api: fauxModel.api,
+        models: [
+          {
+            id: fauxModel.id,
+            name: fauxModel.name,
+            api: fauxModel.api,
+            reasoning: fauxModel.reasoning,
+            input: fauxModel.input,
+            cost: fauxModel.cost,
+            contextWindow: fauxModel.contextWindow,
+            maxTokens: fauxModel.maxTokens,
+            baseUrl: fauxModel.baseUrl,
+          },
+        ],
+      });
+    }
+    if (modelsJson && options.provider) {
+      // models.json providers load via ModelConfig; fetch the composed model
+      // from the runtime so contextWindow/maxTokens defaults come from pi.
+      const composed = modelRuntime.getModel(options.provider, options.model!);
+      if (composed) model = composed as unknown as Model<string>;
+    }
 
     // Stage skills come from the pack, not from pi's resource loading: disable
     // skills/prompt-templates/themes and inject the Stage skill as the system
@@ -159,12 +237,41 @@ export class RealPiRunner implements PiRunner {
     return {
       session,
       cleanup: async () => {
-        faux.unregister();
+        faux?.unregister();
         session.dispose?.();
         await rmSync(agentDir, { recursive: true, force: true });
       },
     };
   }
+}
+
+/**
+ * pi models.json for a custom OpenAI-compatible gateway (the official
+ * convention for LAN/ollama/vLLM endpoints — no capstan-private protocol).
+ * The requested model is listed explicitly (a models.json provider only has
+ * the models it declares). The key interpolates from the environment
+ * (`$NAME`), so no plaintext secret lands on disk.
+ */
+function customGatewayModelsJson(provider: string, modelId: string, key: string, baseUrl?: string): string {
+  const envName = `CAPSTAN_${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
+  process.env[envName] = key;
+  return JSON.stringify(
+    {
+      providers: {
+        [provider]: {
+          name: provider,
+          baseUrl,
+          type: "api",
+          api: "openai-completions",
+          apiKey: `$${envName}`,
+          authHeader: true,
+          models: [{ id: modelId, name: modelId, reasoning: true, contextWindow: 200000, maxTokens: 16384 }],
+        },
+      },
+    },
+    null,
+    2,
+  );
 }
 
 /**
@@ -211,20 +318,39 @@ function mapSessionEvent(event: unknown): SessionEvent | null {
 }
 
 /**
- * Extract a produced file from a successful write-tool execution. Paths are
+ * Extract a produced file from a successful write-tool execution. The write
+ * args (path/content) arrive on `tool_execution_start`; the matching
+ * `tool_execution_end` (paired by toolCallId) confirms success. Paths are
  * resolved against the workspace root; anything escaping it is ignored (the
  * write tool itself is cwd-confined, this is a second guard).
  */
-function extractArtifact(event: unknown, workspaceRoot?: string): { path: string; content: string } | null {
-  if (!workspaceRoot) return null;
-  const e = event as { type?: string; toolName?: string; isError?: boolean; args?: { path?: string; content?: string } };
-  if (e.type !== "tool_execution_end" || e.toolName !== "write" || e.isError) return null;
+function collectWriteArgs(
+  event: unknown,
+  pending: Map<string, { path: string; content: string }>,
+): void {
+  const e = event as { type?: string; toolCallId?: string; toolName?: string; args?: { path?: string; content?: string } };
+  if (e.type !== "tool_execution_start" || e.toolName !== "write") return;
   const rel = e.args?.path;
   const content = e.args?.content;
-  if (typeof rel !== "string" || typeof content !== "string") return null;
-  const resolved = resolve(workspaceRoot, rel);
+  if (typeof e.toolCallId === "string" && typeof rel === "string" && typeof content === "string") {
+    pending.set(e.toolCallId, { path: rel, content });
+  }
+}
+
+function extractArtifact(
+  event: unknown,
+  workspaceRoot: string | undefined,
+  pending: Map<string, { path: string; content: string }>,
+): { path: string; content: string } | null {
+  if (!workspaceRoot) return null;
+  const e = event as { type?: string; toolCallId?: string; toolName?: string; isError?: boolean };
+  if (e.type !== "tool_execution_end" || e.toolName !== "write" || e.isError) return null;
+  const write = typeof e.toolCallId === "string" ? pending.get(e.toolCallId) : undefined;
+  if (!write) return null;
+  pending.delete(e.toolCallId!);
+  const resolved = resolve(workspaceRoot, write.path);
   if (!resolved.startsWith(resolve(workspaceRoot) + sep)) return null;
-  return { path: relative(workspaceRoot, resolved), content };
+  return { path: relative(workspaceRoot, resolved), content: write.content };
 }
 
 function extractFinalText(events: SessionEvent[]): string {
