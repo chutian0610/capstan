@@ -414,6 +414,17 @@ export class Store {
     this.db.prepare("UPDATE runs SET budget_baseline = ? WHERE id = ?").run(baseline, runId);
   }
 
+  /** Cancel semantics (user story 6): queued → cancelled + dequeue; parked → cancelled. */
+  cancelIfNotRunning(runId: number): boolean {
+    const run = this.getRun(runId);
+    if (!run) return false;
+    if (run.status !== "queued" && run.status !== "parked") return false;
+    this.db
+      .prepare("UPDATE runs SET status = 'cancelled', parked_reason = NULL, parked_tier = NULL, finished_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), runId);
+    return true;
+  }
+
   setParkedTier(runId: number, tier: string | null): void {
     this.db.prepare("UPDATE runs SET parked_tier = ? WHERE id = ?").run(tier, runId);
   }

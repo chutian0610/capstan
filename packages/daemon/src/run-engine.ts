@@ -97,6 +97,31 @@ export class RunEngine {
   }
 
   /**
+   * Cancel (user stories 6-7): any non-terminal run → cancelled; no retry,
+   * not a failure. Queued → dequeue; parked → end the suspension; running →
+   * cooperative abort (the pump checks at stage boundaries; the session in
+   * flight is left to finish its step and the run ends cancelled right after).
+   */
+  cancelRun(runId: number): "cancelled" | "cancel-requested" | "not-cancellable" {
+    const store = this.opts.store;
+    const run = store.getRun(runId);
+    if (!run) throw new Error(`run not found: ${runId}`);
+    if (store.cancelIfNotRunning(runId)) return "cancelled";
+    if (run.status === "running") {
+      this.cancelRequested.add(runId);
+      return "cancel-requested";
+    }
+    return "not-cancellable";
+  }
+
+  /** Cooperative cancel check at stage boundaries. */
+  private isCancelRequested(runId: number): boolean {
+    return this.cancelRequested.has(runId);
+  }
+
+  private readonly cancelRequested = new Set<number>();
+
+  /**
    * Answer the run's open ask gate (T5). approve → the run continues from the
    * NEXT stage (the gated stage's output already passed artifacts); the note
    * is injected into the next stage's session. reject → terminal `rejected`,
@@ -190,9 +215,22 @@ export class RunEngine {
     const root = this.opts.workspaceRoot(store.getRun(runId)!.workspaceId);
     const terminal = new Set(["committed", "rejected", "failed"]);
     for (const file of files) {
+      if (this.isCancelRequested(runId)) {
+        store.setRunStatus(runId, "cancelled", { finishedAt: new Date().toISOString() });
+        this.cancelRequested.delete(runId);
+        store.setParkedReason(runId, null);
+        return;
+      }
       const prior = store.listRunFiles(runId).find((f) => f.path === file);
       if (prior && terminal.has(prior.status)) continue; // resume: skip settled files
       const fileOutcome = await this.executeFileChain(runId, flow, file, root);
+      if (this.isCancelRequested(runId)) {
+        store.setRunFileStatus(runId, file, fileOutcome === "committed" ? "committed" : "cancelled", "run cancelled");
+        store.setRunStatus(runId, "cancelled", { finishedAt: new Date().toISOString() });
+        this.cancelRequested.delete(runId);
+        store.setParkedReason(runId, null);
+        return;
+      }
       if (fileOutcome === "failed") {
         store.setRunFileStatus(runId, file, "failed", "stage session failed");
       } else if (fileOutcome === "rejected") {
@@ -260,11 +298,19 @@ export class RunEngine {
     const startIndex =
       firstIncomplete === -1 ? Math.min(stageRows.length, flow.stages.length) : firstIncomplete;
     const root = this.opts.workspaceRoot(store.getRun(runId)!.workspaceId);
-    let outcome: "completed" | "parked" | "failed" = "completed";
+    let outcome: "completed" | "parked" | "failed" | "cancelled" = "completed";
     try {
       for (let index = startIndex; index < flow.stages.length; index++) {
+        if (this.isCancelRequested(runId)) {
+          outcome = "cancelled";
+          break;
+        }
         const stage = flow.stages[index]!;
         const stageOutcome = await this.executeStage(runId, index, stage, inputs, root);
+        if (this.isCancelRequested(runId)) {
+          outcome = "cancelled";
+          break;
+        }
         if (stageOutcome !== "completed") {
           outcome = stageOutcome;
           break; // parked: stop the run here; resume continues from this stage
@@ -290,6 +336,14 @@ export class RunEngine {
       // Parked keeps the run open (finishedAt stays null; user story 12: no
       // implicit expiry).
       store.setRunStatus(runId, "parked");
+    } else if (outcome === "cancelled") {
+      // User story 7: cancelled is a terminal state, not a failure; the
+      // in-flight stage row gets its cancelled marker too.
+      const runningRow = store.listStageRuns(runId).find((s) => s.status === "running");
+      if (runningRow) store.setStageRunStatus(runningRow.id, "cancelled", { finishedAt: new Date().toISOString() });
+      store.setRunStatus(runId, "cancelled", { finishedAt: new Date().toISOString() });
+      this.cancelRequested.delete(runId);
+      store.setParkedReason(runId, null);
     } else {
       store.setRunStatus(runId, "failed", { finishedAt: new Date().toISOString() });
     }

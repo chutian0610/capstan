@@ -10,6 +10,7 @@ import { discoverPacks } from "./packs.ts";
 import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
+import { ScheduleTrigger, flowSchedule } from "./schedule-trigger.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
 import type { RunRow, Store, WorkspaceRow } from "./store.ts";
 
@@ -27,6 +28,8 @@ export interface DaemonOptions {
   watchDebounceMs?: number;
   /** Leash settings override (tests); spec defaults otherwise. */
   budget?: import("./budget.ts").BudgetConfig;
+  /** Schedule poll interval override (tests); default 30s. */
+  schedulePollMs?: number;
   store: Store;
   runner: PiRunner;
 }
@@ -66,6 +69,26 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   // Watch triggers: one per installed workspace's inbox (user story 20).
   // v1 watch path: the learning ingest flow is the only watchable workflow.
   const watchTriggers: WatchTrigger[] = [];
+  const scheduleTriggers: ScheduleTrigger[] = [];
+  const attachSchedule = (workspaceId: number, flow: FlowDefinition): void => {
+    const cron = flowSchedule(flow);
+    if (!cron) return;
+    const trigger = new ScheduleTrigger({
+      cron,
+      pollMs: options.schedulePollMs ?? 30_000,
+      onFire: () => {
+        // DailyCap throws DailyCapReachedError; swallow — scheduler retries
+        // next minute, recovers naturally tomorrow (user story 32).
+        try {
+          engine.startRun({ workspaceId, flow, trigger: "schedule", inputs: {} });
+        } catch (error) {
+          if (!(error instanceof DailyCapReachedError)) throw error;
+        }
+      },
+    });
+    trigger.start();
+    scheduleTriggers.push(trigger);
+  };
   const attachWatcher = (workspaceId: number): void => {
     const ws = options.store.getWorkspace(workspaceId);
     if (!ws) return;
@@ -84,7 +107,15 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     trigger.start();
     watchTriggers.push(trigger);
   };
-  for (const ws of options.store.listWorkspaces()) attachWatcher(ws.id);
+  for (const ws of options.store.listWorkspaces()) {
+    attachWatcher(ws.id);
+    // v1: a workspace's flow with a declared schedule gets its trigger.
+    const learning = loadLearningIngestFlow(packsRoot);
+    if (learning) {
+      const cron = (learning.triggers as unknown as { schedule?: { cron?: string } }).schedule?.cron;
+      if (cron) attachSchedule(ws.id, learning);
+    }
+  }
 
   const routes: Route[] = [
     ...debugRoutes(options.runner),
@@ -121,6 +152,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
       if (closed) return Promise.resolve();
       closed = true;
       watchTriggers.forEach((t) => t.stop());
+      scheduleTriggers.forEach((t) => t.stop());
       return new Promise<void>((resolve, reject) => {
         server.close((error) => (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve()));
         options.store.close();
@@ -276,6 +308,26 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
           throw error;
         }
         sendJson(res, 202, { runId, flowName: loaded.flow.name, snapshotFrozen: true });
+      },
+    },
+    {
+      // Cancel (user stories 6-7): queued/parked → cancelled immediately;
+      // running → cooperative abort at the stage boundary.
+      method: "POST",
+      pattern: "/runs/:id/cancel",
+      handler: async (_req, res, params) => {
+        let result: string;
+        try {
+          result = engine.cancelRun(Number(params.id));
+        } catch (error) {
+          sendJson(res, 404, { error: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        if (result === "not-cancellable") {
+          sendJson(res, 409, { error: `run ${params.id} is already terminal` });
+          return;
+        }
+        sendJson(res, result === "cancelled" ? 200 : 202, { cancelled: true, mode: result });
       },
     },
     {
