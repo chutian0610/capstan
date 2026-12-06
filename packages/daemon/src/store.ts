@@ -36,12 +36,14 @@ export interface RunRow {
   inputTokens: number;
   outputTokens: number;
   resumeCount: number;
+  /** Why the run parked (null unless parked). */
+  parkedReason: string | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
 }
 
-export type StageStatus = "pending" | "running" | "completed" | "interrupted" | "cancelled" | "failed";
+export type StageStatus = "pending" | "running" | "completed" | "interrupted" | "cancelled" | "failed" | "parked";
 
 export interface StageRunRow {
   id: number;
@@ -49,7 +51,10 @@ export interface StageRunRow {
   stageIndex: number;
   name: string;
   status: StageStatus;
+  /** Attempts consumed (1 = first run); retries chain on the same row (T4). */
+  attempts: number;
   outputTokens: number;
+  lastGateReason: string | null;
   startedAt: string | null;
   finishedAt: string | null;
 }
@@ -93,10 +98,16 @@ const MIGRATIONS: string[] = [
     stage_index INTEGER NOT NULL,
     name TEXT NOT NULL,
     status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     started_at TEXT,
     finished_at TEXT
   );
+  `,
+  // 0003 — parked reason + gate status (T4: artifacts gate + retry + Parked).
+  `
+  ALTER TABLE runs ADD COLUMN parked_reason TEXT;
+  ALTER TABLE stage_runs ADD COLUMN last_gate_reason TEXT;
   `,
 ];
 
@@ -193,7 +204,7 @@ export class Store {
       .prepare(
         `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
                 trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
-                resume_count AS resumeCount, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+                resume_count AS resumeCount, parked_reason AS parkedReason, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
          FROM runs WHERE id = ?`,
       )
       .get(id) as RunRow | undefined;
@@ -205,7 +216,7 @@ export class Store {
       .prepare(
         `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
                 trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
-                resume_count AS resumeCount, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+                resume_count AS resumeCount, parked_reason AS parkedReason, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
          FROM runs WHERE status IN ('running', 'queued') ORDER BY status = 'running' DESC, id LIMIT 1`,
       )
       .get() as RunRow | undefined;
@@ -216,7 +227,7 @@ export class Store {
       .prepare(
         `SELECT id, workspace_id AS workspaceId, flow_name AS flowName, status, flow_snapshot AS flowSnapshot,
                 trigger, inputs, input_tokens AS inputTokens, output_tokens AS outputTokens,
-                resume_count AS resumeCount, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
+                resume_count AS resumeCount, parked_reason AS parkedReason, created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt
          FROM runs ORDER BY id DESC`,
       )
       .all() as RunRow[];
@@ -256,8 +267,8 @@ export class Store {
   getStageRun(id: number): StageRunRow | undefined {
     return this.db
       .prepare(
-        `SELECT id, run_id AS runId, stage_index AS stageIndex, name, status, output_tokens AS outputTokens,
-                started_at AS startedAt, finished_at AS finishedAt
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, name, status, attempts, output_tokens AS outputTokens,
+                last_gate_reason AS lastGateReason, started_at AS startedAt, finished_at AS finishedAt
          FROM stage_runs WHERE id = ?`,
       )
       .get(id) as StageRunRow | undefined;
@@ -266,8 +277,8 @@ export class Store {
   listStageRuns(runId: number): StageRunRow[] {
     return this.db
       .prepare(
-        `SELECT id, run_id AS runId, stage_index AS stageIndex, name, status, output_tokens AS outputTokens,
-                started_at AS startedAt, finished_at AS finishedAt
+        `SELECT id, run_id AS runId, stage_index AS stageIndex, name, status, attempts, output_tokens AS outputTokens,
+                last_gate_reason AS lastGateReason, started_at AS startedAt, finished_at AS finishedAt
          FROM stage_runs WHERE run_id = ? ORDER BY stage_index`,
       )
       .all(runId) as StageRunRow[];
@@ -276,13 +287,21 @@ export class Store {
   setStageRunStatus(
     id: number,
     status: StageStatus,
-    fields: { outputTokens?: number; startedAt?: string; finishedAt?: string } = {},
+    fields: { outputTokens?: number; attempts?: number; lastGateReason?: string; startedAt?: string; finishedAt?: string } = {},
   ): void {
     const sets: string[] = ["status = ?"];
     const values: unknown[] = [status];
     if (fields.outputTokens !== undefined) {
       sets.push("output_tokens = ?");
       values.push(fields.outputTokens);
+    }
+    if (fields.attempts !== undefined) {
+      sets.push("attempts = ?");
+      values.push(fields.attempts);
+    }
+    if (fields.lastGateReason !== undefined) {
+      sets.push("last_gate_reason = ?");
+      values.push(fields.lastGateReason);
     }
     if (fields.startedAt !== undefined) {
       sets.push("started_at = ?");
@@ -294,6 +313,10 @@ export class Store {
     }
     values.push(id);
     this.db.prepare(`UPDATE stage_runs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+  }
+
+  setParkedReason(runId: number, reason: string | null): void {
+    this.db.prepare("UPDATE runs SET parked_reason = ? WHERE id = ?").run(reason, runId);
   }
 
   close(): void {

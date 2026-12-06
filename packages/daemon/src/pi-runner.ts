@@ -9,6 +9,8 @@ export type SessionEvent =
   | { type: "tool_call"; id: string; name: string; input: unknown }
   | { type: "tool_result"; id: string; output: unknown }
   | { type: "usage"; inputTokens: number; outputTokens: number }
+  /** The session produced a file artifact (workspace-relative path). */
+  | { type: "artifact"; path: string; content: string }
   | { type: "session_end"; reason: "completed" | "aborted" | "error"; error?: string };
 
 export interface SessionOptions {
@@ -27,6 +29,8 @@ export interface SessionResult {
   finalText: string;
   inputTokens: number;
   outputTokens: number;
+  /** Files the session produced (extracted from artifact events / tool calls). */
+  artifacts: Array<{ path: string; content: string }>;
 }
 
 /**

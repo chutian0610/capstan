@@ -58,7 +58,9 @@ export class RealPiRunner implements PiRunner {
       await session.prompt(options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage);
       const finalText = session.getLastAssistantText?.() ?? extractFinalText(events);
       const usage = extractUsage(events);
-      return { events, finalText, inputTokens: usage.input, outputTokens: usage.output };
+      // Artifact extraction from real tool calls lands with the write tool in
+      // T6; sessions without file tools legitimately produce none.
+      return { events, finalText, inputTokens: usage.input, outputTokens: usage.output, artifacts: [] };
     } finally {
       await cleanup();
     }

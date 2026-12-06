@@ -17,6 +17,11 @@ export class FakePiRunner implements PiRunner {
     this.queue = [...scenarios];
   }
 
+  /** Push more scripted scenarios after construction (multi-phase tests). */
+  addScenarios(scenarios: ScriptedScenario[]): void {
+    this.queue.push(...scenarios);
+  }
+
   async runSession(options: SessionOptions): Promise<SessionResult> {
     const scenario = this.queue.shift();
     if (!scenario) {
@@ -26,18 +31,18 @@ export class FakePiRunner implements PiRunner {
     let inputTokens = 0;
     let outputTokens = 0;
     let finalText = "";
-    let role: "user" | "assistant" | undefined;
+    const artifacts: Array<{ path: string; content: string }> = [];
     for (const event of events as SessionEvent[]) {
       if (event.type === "usage") {
         inputTokens += event.inputTokens;
         outputTokens += event.outputTokens;
       } else if (event.type === "message_delta" && event.role === "assistant") {
         finalText += event.text;
-      } else if (event.type === "message_start" || event.type === "message_end") {
-        role = event.role;
+      } else if (event.type === "artifact") {
+        artifacts.push({ path: event.path, content: event.content });
       }
     }
     void options; // The fake ignores prompts; the real runner (T3+) will not.
-    return { events, finalText, inputTokens, outputTokens };
+    return { events, finalText, inputTokens, outputTokens, artifacts };
   }
 }

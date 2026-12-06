@@ -213,6 +213,20 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
       },
     },
     {
+      // Resume a parked run from its parked stage (user story 33).
+      method: "POST",
+      pattern: "/runs/:id/resume",
+      handler: async (_req, res, params) => {
+        try {
+          engine.resumeRun(Number(params.id));
+        } catch (error) {
+          sendJson(res, 409, { error: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        sendJson(res, 202, { resumed: true, runId: Number(params.id) });
+      },
+    },
+    {
       method: "GET",
       pattern: "/runs",
       handler: async (_req, res) => {
@@ -249,6 +263,7 @@ function runSummary(run: RunRow) {
     inputTokens: run.inputTokens,
     outputTokens: run.outputTokens,
     resumeCount: run.resumeCount,
+    parkedReason: run.parkedReason,
     createdAt: run.createdAt,
     startedAt: run.startedAt,
     finishedAt: run.finishedAt,
