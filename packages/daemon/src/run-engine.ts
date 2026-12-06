@@ -2,7 +2,7 @@ import { artifactsGate, retryDecision, type ArtifactCandidate, type GateVerdict 
 import type { FlowDefinition, FlowStage } from "./flow.ts";
 import { commitGate, externalEditConflict, hashLocalFile, type CommitCandidate } from "./provenance.ts";
 import { gitCommitAll } from "./install.ts";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import type { PiRunner, SessionOptions } from "./pi-runner.ts";
 import type { Store } from "./store.ts";
@@ -76,7 +76,9 @@ export class RunEngine {
    * Answer the run's open ask gate (T5). approve → the run continues from the
    * NEXT stage (the gated stage's output already passed artifacts); the note
    * is injected into the next stage's session. reject → terminal `rejected`,
-   * not a failure (user story 17).
+   * not a failure (user story 17). Batch runs (T7): the answer settles only
+   * the parked FILE — approve continues the batch, reject marks that file
+   * rejected and the batch moves on.
    */
   answerAsk(runId: number, decision: "approve" | "reject", note: string | null): void {
     const store = this.opts.store;
@@ -86,17 +88,34 @@ export class RunEngine {
     const gate = store.getOpenAskGate(runId);
     if (!gate) throw new Error(`run ${runId} has no open ask gate`);
     store.answerAskGate(gate.id, decision === "approve" ? "approved" : "rejected", note);
+    // Batch runs: several per-file stage rows share a stage_index — the gated
+    // row is the one currently parked.
+    const gatedStage =
+      store.listStageRuns(runId).find((s) => s.stageIndex === gate.stageIndex && s.status === "parked") ??
+      store.listStageRuns(runId).find((s) => s.stageIndex === gate.stageIndex);
+    const parkedFile = store.listRunFiles(runId).find((f) => f.status === "parked");
     if (decision === "reject") {
+      if (parkedFile) {
+        // Reject settles this file; the batch continues with the rest.
+        store.setRunFileStatus(runId, parkedFile.path, "rejected", note ?? "ask gate rejected");
+        if (gatedStage) store.setStageRunStatus(gatedStage.id, "failed", { lastGateReason: "ask gate rejected" });
+        store.setRunStatus(runId, "queued");
+        store.setParkedReason(runId, null);
+        void this.pump();
+        return;
+      }
       store.setRunStatus(runId, "rejected", { finishedAt: new Date().toISOString() });
       store.setParkedReason(runId, null);
       return;
     }
     // approve: the gated stage does NOT rerun (its output already passed
-    // artifacts; decision #11) — mark it complete so resume starts at the
-    // stage AFTER it, with the note injected into that session.
-    const gatedStage = store.listStageRuns(runId).find((s) => s.stageIndex === gate.stageIndex);
+    // artifacts; decision #11) — mark it complete; the note is injected into
+    // the next stage's session.
     if (gatedStage) {
       store.setStageRunStatus(gatedStage.id, "completed", { finishedAt: new Date().toISOString() });
+    }
+    if (parkedFile) {
+      store.setRunFileStatus(runId, parkedFile.path, "parked-approved", note ?? undefined);
     }
     store.setRunStatus(runId, "queued");
     store.setParkedReason(runId, null);
@@ -123,6 +142,86 @@ export class RunEngine {
   }
 
   private async executeRun(runId: number, flow: FlowDefinition, inputs: Record<string, unknown>): Promise<void> {
+    // Batch path (T7): a files list (watch aggregation / manual multi-file)
+    // walks the stage chain per file with per-file state.
+    const files = Array.isArray(inputs.files) && inputs.files.length > 0 ? (inputs.files as string[]) : null;
+    if (files) {
+      await this.executeBatchRun(runId, flow, inputs, files);
+      return;
+    }
+    await this.executeSingleRun(runId, flow, inputs);
+  }
+
+  /**
+   * Batch path (T7, user stories 21/23/25/27): files landing in one debounce
+   * window share a Run; each file walks the stage chain independently — one
+   * file failing or rejected only marks THAT file. Run terminal state
+   * aggregates per-file outcomes: all rejected → rejected; otherwise
+   * completed. Committed sources archive to processed/ (story 27).
+   */
+  private async executeBatchRun(runId: number, flow: FlowDefinition, inputs: Record<string, unknown>, files: string[]): Promise<void> {
+    const store = this.opts.store;
+    store.setRunStatus(runId, "running");
+    store.addRunFiles(runId, files);
+    const root = this.opts.workspaceRoot(store.getRun(runId)!.workspaceId);
+    const terminal = new Set(["committed", "rejected", "failed"]);
+    for (const file of files) {
+      const prior = store.listRunFiles(runId).find((f) => f.path === file);
+      if (prior && terminal.has(prior.status)) continue; // resume: skip settled files
+      const fileOutcome = await this.executeFileChain(runId, flow, file, root);
+      if (fileOutcome === "failed") {
+        store.setRunFileStatus(runId, file, "failed", "stage session failed");
+      } else if (fileOutcome === "rejected") {
+        store.setRunFileStatus(runId, file, "rejected", "ask gate rejected");
+      } else if (fileOutcome === "parked") {
+        store.setRunFileStatus(runId, file, "parked");
+        store.setRunStatus(runId, "parked");
+        return; // stop the batch here; the answer continues it
+      } else {
+        store.setRunFileStatus(runId, file, "committed");
+        this.archiveSource(root, file);
+      }
+    }
+    const states = store.listRunFiles(runId).map((f) => f.status);
+    // parked-approved files finished their chain on resume; count them committed.
+    const effective = states.map((s) => (s === "parked-approved" ? "committed" : s));
+    store.setRunStatus(runId, effective.every((s) => s === "rejected") ? "rejected" : "completed", {
+      finishedAt: new Date().toISOString(),
+    });
+  }
+
+  /** Walk the stage chain for ONE file. Per-file stage rows (name-prefixed); completed stages never rerun on resume. */
+  private async executeFileChain(
+    runId: number,
+    flow: FlowDefinition,
+    file: string,
+    root: string,
+  ): Promise<"committed" | "rejected" | "parked" | "failed"> {
+    for (const [index, stage] of flow.stages.entries()) {
+      const perFileName = `${file} :: ${stage.name}`;
+      const priorRow = this.opts.store.listStageRuns(runId).find((s) => s.stageIndex === index && s.name === perFileName);
+      if (priorRow?.status === "completed") continue; // resume: don't rerun
+      const perFileStage: FlowStage = { ...stage, name: perFileName };
+      const outcome = await this.executeStage(runId, index, perFileStage, { file }, root);
+      if (outcome === "parked") return "parked";
+    }
+    return "committed";
+  }
+
+  /** Ingest lifecycle: committed sources move to processed/ (user story 27). Best-effort — the entry is already committed. */
+  private archiveSource(root: string, file: string): void {
+    const rel = file.includes("/") ? file : `inbox/${file}`;
+    const source = join(root, rel);
+    const target = join(root, "processed", rel.replace(/^.*\//, ""));
+    try {
+      mkdirSync(join(root, "processed"), { recursive: true });
+      renameSync(source, target);
+    } catch {
+      /* already moved or gone */
+    }
+  }
+
+  private async executeSingleRun(runId: number, flow: FlowDefinition, inputs: Record<string, unknown>): Promise<void> {
     const store = this.opts.store;
     const stageRows = store.listStageRuns(runId);
     if (stageRows.length === 0) {
@@ -181,7 +280,8 @@ export class RunEngine {
     workspaceRoot: string,
   ): Promise<"completed" | "parked"> {
     const store = this.opts.store;
-    const existing = store.listStageRuns(runId).find((s) => s.stageIndex === index);
+    // Batch runs carry per-file rows sharing a stage_index — match on name too.
+    const existing = store.listStageRuns(runId).find((s) => s.stageIndex === index && s.name === stage.name);
     const stageRun = existing ?? store.createStageRun(runId, index, stage.name);
     let attempts = stageRun.attempts;
     for (;;) {

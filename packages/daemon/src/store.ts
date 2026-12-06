@@ -137,6 +137,17 @@ const MIGRATIONS: string[] = [
     UNIQUE (workspace_id, path)
   );
   `,
+  // 0006 — per-file state for batch runs (T7: watch aggregation).
+  `
+  CREATE TABLE run_files (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    detail TEXT,
+    UNIQUE (run_id, path)
+  );
+  `,
 ];
 
 export type AskGateStatus = "open" | "approved" | "rejected";
@@ -462,6 +473,28 @@ export class Store {
          FROM assets WHERE workspace_id = ? ORDER BY path`,
       )
       .all(workspaceId) as AssetRow[];
+  }
+
+  // ---- run files (T7 batch state) ----
+
+  addRunFiles(runId: number, paths: string[]): void {
+    const insert = this.db.prepare("INSERT OR IGNORE INTO run_files (run_id, path, status) VALUES (?, ?, 'pending')");
+    const tx = this.db.transaction((paths2: string[]) => {
+      for (const path of paths2) insert.run(runId, path);
+    });
+    tx(paths);
+  }
+
+  listRunFiles(runId: number): Array<{ id: number; runId: number; path: string; status: string; detail: string | null }> {
+    return this.db
+      .prepare("SELECT id, run_id AS runId, path, status, detail FROM run_files WHERE run_id = ? ORDER BY path")
+      .all(runId) as Array<{ id: number; runId: number; path: string; status: string; detail: string | null }>;
+  }
+
+  setRunFileStatus(runId: number, path: string, status: string, detail?: string): void {
+    this.db
+      .prepare("UPDATE run_files SET status = ?, detail = COALESCE(?, detail) WHERE run_id = ? AND path = ?")
+      .run(status, detail ?? null, runId, path);
   }
 
   close(): void {

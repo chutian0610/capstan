@@ -9,6 +9,7 @@ import type { PiRunner } from "./pi-runner.ts";
 import { discoverPacks } from "./packs.ts";
 import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { RunEngine } from "./run-engine.ts";
+import { WatchTrigger } from "./watch-trigger.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
 import type { RunRow, Store, WorkspaceRow } from "./store.ts";
 
@@ -22,6 +23,8 @@ export interface DaemonOptions {
   packsRoot?: string;
   /** Root under which workspace instances are created (defaults <stateRoot>/workspaces). */
   workspacesRoot?: string;
+  /** Watch debounce window override (tests shorten it); default 30s. */
+  watchDebounceMs?: number;
   store: Store;
   runner: PiRunner;
 }
@@ -56,16 +59,41 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
       return ws.root;
     },
   });
+
+  // Watch triggers: one per installed workspace's inbox (user story 20).
+  // v1 watch path: the learning ingest flow is the only watchable workflow.
+  const watchTriggers: WatchTrigger[] = [];
+  const attachWatcher = (workspaceId: number): void => {
+    const ws = options.store.getWorkspace(workspaceId);
+    if (!ws) return;
+    const inbox = join(ws.root, "inbox");
+    if (!existsSync(inbox)) return;
+    const trigger = new WatchTrigger({
+      dir: inbox,
+      debounceMs: options.watchDebounceMs ?? 30_000,
+      onBatch: (files) => {
+        // Watch aggregation: one Run for the whole window (user story 21).
+        const flow = loadLearningIngestFlow(packsRoot);
+        if (!flow) return;
+        engine.startRun({ workspaceId, flow, trigger: "watch", inputs: { files } });
+      },
+    });
+    trigger.start();
+    watchTriggers.push(trigger);
+  };
+  for (const ws of options.store.listWorkspaces()) attachWatcher(ws.id);
+
   const routes: Route[] = [
     ...debugRoutes(options.runner),
     ...systemRoutes(),
-    ...packRoutes(options.store, packsRoot, workspacesRoot),
+    ...packRoutes(options.store, packsRoot, workspacesRoot, attachWatcher),
     ...flowRoutes(options.store, packsRoot, engine),
   ];
 
   const server = createServer((req, res) => {
     void handle(routes, auth, req, res);
   });
+  let closed = false;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -86,15 +114,27 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     port: actualPort,
     consoleUrl,
     authToken: auth.token,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
+    close: () => {
+      if (closed) return Promise.resolve();
+      closed = true;
+      watchTriggers.forEach((t) => t.stop());
+      return new Promise<void>((resolve, reject) => {
+        server.close((error) => (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve()));
         options.store.close();
-      }),
+      });
+    },
   };
 }
 
-function packRoutes(store: Store, packsRoot: string, workspacesRoot: string): Route[] {
+/** v1 watch path: the learning ingest flow is the only watchable workflow. */
+function loadLearningIngestFlow(packsRoot: string): FlowDefinition | null {
+  const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === "learning");
+  const flowPath = pack ? join(pack.dir, "workflows", "ingest.flow.yml") : null;
+  if (!flowPath || !existsSync(flowPath)) return null;
+  return parseFlow(readFileSync(flowPath, "utf8"));
+}
+
+function packRoutes(store: Store, packsRoot: string, workspacesRoot: string, attachWatcher: (workspaceId: number) => void): Route[] {
   return [
     {
       // Console "packs" view: discovered packs with installed state (user story 48).
@@ -128,6 +168,7 @@ function packRoutes(store: Store, packsRoot: string, workspacesRoot: string): Ro
           return;
         }
         const result = installPack(store, pack, resolve(workspacesRoot));
+        if (result.created) attachWatcher(result.workspaceId);
         const ws = store.getWorkspace(result.workspaceId)!;
         sendJson(res, result.created ? 201 : 200, {
           installed: true,

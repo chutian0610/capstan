@@ -91,9 +91,24 @@ async function waitForRunStatus(daemon: StartedDaemon, runId: number, statuses: 
 }
 
 test("gate pass: artifact produced → stage completes, run completes", async () => {
+  const gateYml = [
+    "name: one",
+    "title: One",
+    "triggers:",
+    "  manual:",
+    "    inputs:",
+    "stages:",
+    "  - name: produce",
+    "    skill: make an artifact",
+    "    tools: []",
+    "    gate:",
+    "      artifacts:",
+    "        expectedDirs:",
+    "          - wiki",
+  ].join("\n");
   const runner = new FakePiRunner([{ jsonl: producingJsonl("made it") }]);
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const started = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId, inputs: {} });
+  const { daemon, workspaceId } = await startDaemonWithGatedFlow(gateYml, runner);
+  const started = await httpJson(daemon, "POST", "/packs/gated/flows/one/runs", { workspaceId, inputs: {} });
   const run = await waitForRunStatus(daemon, started.json.runId, ["completed"]);
   assert.equal(run.stages[0].status, "completed");
   assert.equal(run.stages[0].attempts, 1);
@@ -102,14 +117,14 @@ test("gate pass: artifact produced → stage completes, run completes", async ()
 // Gate that always rejects: give the flow a gate via a custom pack? The
 // vendored learning flow has no gate in T3 shape — inject one through a flow
 // snapshot by using a dedicated test flow file in a scratch pack dir.
-async function startDaemonWithGatedFlow(gateYml: string) {
+async function startDaemonWithGatedFlow(gateYml: string, runnerOverride?: FakePiRunner) {
   const packsRoot = freshTempRoot();
   const packDir = join(packsRoot, "gated");
   mkdirSync(join(packDir, "workflows"), { recursive: true });
   writeFileSync(join(packDir, "pack.yml"), "name: gated\ntitle: Gated Pack\nversion: 0.0.1\nassetDirs:\n  - wiki\n");
   writeFileSync(join(packDir, "workflows", "one.flow.yml"), gateYml);
   const stateRoot = freshTempRoot();
-  const runner = new FakePiRunner();
+  const runner = runnerOverride ?? new FakePiRunner();
   const daemon = await serve({ stateRoot, packsRoot, runner });
   daemons.push(daemon);
   await httpJson(daemon, "POST", "/packs/gated/install");
@@ -165,9 +180,24 @@ test("gate fail ×retries → run parked with reason; resume from parked stage c
 });
 
 test("resume on a non-parked run 409s", async () => {
+  const gateYml = [
+    "name: one",
+    "title: One",
+    "triggers:",
+    "  manual:",
+    "    inputs:",
+    "stages:",
+    "  - name: produce",
+    "    skill: make an artifact",
+    "    tools: []",
+    "    gate:",
+    "      artifacts:",
+    "        expectedDirs:",
+    "          - wiki",
+  ].join("\n");
   const runner = new FakePiRunner([{ jsonl: producingJsonl("ok") }]);
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const started = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId, inputs: {} });
+  const { daemon, workspaceId } = await startDaemonWithGatedFlow(gateYml, runner);
+  const started = await httpJson(daemon, "POST", "/packs/gated/flows/one/runs", { workspaceId, inputs: {} });
   await waitForRunStatus(daemon, started.json.runId, ["completed"]);
   const res = await httpJson(daemon, "POST", `/runs/${started.json.runId}/resume`);
   assert.equal(res.status, 409);

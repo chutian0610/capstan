@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -46,6 +46,28 @@ async function startDaemonWithRunner(runner: FakePiRunner) {
   const packs = await httpJson(daemon, "GET", "/packs");
   const learning = packs.json.packs.find((p: { name: string }) => p.name === "learning");
   return { daemon, workspaceId: learning.workspace.id as number, stateRoot };
+}
+
+/**
+ * Bare single-stage flow pack: engine-semantics tests (T3) shouldn't ride the
+ * learning ingest flow, which grew gates in T4-T7. This pack stays ungated.
+ */
+async function startDaemonWithBareFlow(runner: FakePiRunner) {
+  const packsRoot = freshTempRoot();
+  const packDir = join(packsRoot, "bare");
+  mkdirSync(join(packDir, "workflows"), { recursive: true });
+  writeFileSync(join(packDir, "pack.yml"), "name: bare\ntitle: Bare\nversion: 0.0.1\nassetDirs:\n  - wiki\n");
+  writeFileSync(
+    join(packDir, "workflows", "one.flow.yml"),
+    ["name: one", "title: One", "triggers:", "  manual:", "    inputs:", "stages:", "  - name: solo", "    skill: solo skill", "    tools: []"].join("\n"),
+  );
+  const stateRoot = freshTempRoot();
+  const daemon = await serve({ stateRoot, packsRoot, runner });
+  daemons.push(daemon);
+  await httpJson(daemon, "POST", "/packs/bare/install");
+  const packs = await httpJson(daemon, "GET", "/packs");
+  const bare = packs.json.packs.find((p: { name: string }) => p.name === "bare");
+  return { daemon, workspaceId: bare.workspace.id as number };
 }
 
 function httpJson(daemon: StartedDaemon, method: string, path: string, body?: unknown) {
@@ -155,44 +177,44 @@ test("parseFlow reads multiple stages with tools and gate passthrough", () => {
 
 test("manual trigger runs a bare flow end-to-end (queued→running→completed)", async () => {
   const runner = new FakePiRunner([{ jsonl: okJsonl("distilled output") }]);
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const res = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", {
+  const { daemon, workspaceId } = await startDaemonWithBareFlow(runner);
+  const res = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", {
     workspaceId,
-    inputs: { files: ["inbox/a.md"] },
+    inputs: {},
   });
   assert.equal(res.status, 202);
   assert.equal(res.json.snapshotFrozen, true);
   const run = await waitForRunStatus(daemon, res.json.runId, ["completed"]);
-  assert.equal(run.flowName, "ingest");
+  assert.equal(run.flowName, "one");
   assert.equal(run.inputTokens, 10);
   assert.equal(run.outputTokens, 20);
   assert.ok(run.startedAt);
   assert.ok(run.finishedAt);
   // Stage record completed with its token share.
   assert.equal(run.stages.length, 1);
-  assert.equal(run.stages[0].name, "distill");
+  assert.equal(run.stages[0].name, "solo");
   assert.equal(run.stages[0].status, "completed");
   assert.equal(run.stages[0].outputTokens, 20);
 });
 
 test("run detail exposes the frozen flow snapshot (ADR-0004)", async () => {
   const runner = new FakePiRunner([{ jsonl: okJsonl("x") }]);
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const started = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId, inputs: {} });
+  const { daemon, workspaceId } = await startDaemonWithBareFlow(runner);
+  const started = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", { workspaceId, inputs: {} });
   await waitForRunStatus(daemon, started.json.runId, ["completed"]);
   const detail = await httpJson(daemon, "GET", `/runs/${started.json.runId}`);
-  assert.equal(detail.json.flowSnapshot.name, "ingest");
-  assert.equal(detail.json.flowSnapshot.stages[0].skill.includes("提炼"), true);
+  assert.equal(detail.json.flowSnapshot.name, "one");
+  assert.equal(detail.json.flowSnapshot.stages[0].skill, "solo skill");
 });
 
 test("run with unknown workspace or flow fails cleanly", async () => {
   const runner = new FakePiRunner();
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const badWs = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId: 999, inputs: {} });
+  const { daemon, workspaceId } = await startDaemonWithBareFlow(runner);
+  const badWs = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", { workspaceId: 999, inputs: {} });
   assert.equal(badWs.status, 404);
-  const missingWs = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { inputs: {} });
+  const missingWs = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", { inputs: {} });
   assert.equal(missingWs.status, 400);
-  const badFlow = await httpJson(daemon, "POST", "/packs/learning/flows/nope/runs", { workspaceId, inputs: {} });
+  const badFlow = await httpJson(daemon, "POST", "/packs/bare/flows/nope/runs", { workspaceId, inputs: {} });
   assert.equal(badFlow.status, 404);
 });
 
@@ -209,8 +231,8 @@ test("flows endpoint exposes manual input schemas for the form", async () => {
 test("failed stage session → run failed (no retry in T3; retries land T4)", async () => {
   // One scenario for install's none; engine's first session throws (empty queue).
   const runner = new FakePiRunner();
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const started = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId, inputs: {} });
+  const { daemon, workspaceId } = await startDaemonWithBareFlow(runner);
+  const started = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", { workspaceId, inputs: {} });
   const run = await waitForRunStatus(daemon, started.json.runId, ["failed"]);
   assert.equal(run.stages[0].status, "failed");
 });
@@ -220,10 +242,10 @@ test("runs list shows newest first", async () => {
     { jsonl: okJsonl("one") },
     { jsonl: okJsonl("two") },
   ]);
-  const { daemon, workspaceId } = await startDaemonWithRunner(runner);
-  const first = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId, inputs: {} });
+  const { daemon, workspaceId } = await startDaemonWithBareFlow(runner);
+  const first = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", { workspaceId, inputs: {} });
   await waitForRunStatus(daemon, first.json.runId, ["completed"]);
-  const second = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", { workspaceId, inputs: {} });
+  const second = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", { workspaceId, inputs: {} });
   await waitForRunStatus(daemon, second.json.runId, ["completed"]);
   const list = await httpJson(daemon, "GET", "/runs");
   assert.equal(list.json.runs.length, 2);

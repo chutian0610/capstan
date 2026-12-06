@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -53,22 +53,30 @@ async function waitForRunStatus(daemon: StartedDaemon, runId: number, statuses: 
   }
 }
 
-test("RealPiRunner: session with write tool produces artifacts via tool calls", async () => {
+test("RealPiRunner: real session plumbing through the daemon (write tool registered)", async () => {
   const stateRoot = mkdtempSync(join(tmpdir(), "capstan-t6-real-"));
   tempRoots.push(stateRoot);
+  // Dedicated ungated pack with the write tool whitelisted: exercises the
+  // real session + tool plumbing without coupling to learning ingest gates.
+  const packsRoot = mkdtempSync(join(tmpdir(), "capstan-t6-pack-"));
+  tempRoots.push(packsRoot);
+  const packDir = join(packsRoot, "bare");
+  mkdirSync(join(packDir, "workflows"), { recursive: true });
+  writeFileSync(join(packDir, "pack.yml"), "name: bare\ntitle: Bare\nversion: 0.0.1\nassetDirs:\n  - wiki\n");
+  writeFileSync(
+    join(packDir, "workflows", "one.flow.yml"),
+    ["name: one", "title: One", "triggers:", "  manual:", "    inputs:", "stages:", "  - name: solo", "    skill: solo skill", "    tools:", "      - write"].join("\n"),
+  );
   const runner = new RealPiRunner({ fauxResponses: ["writing the entry"] });
-  const daemon = await serve({ stateRoot, packsRoot: join(new URL("../../..", import.meta.url).pathname, "packages", "packs"), runner });
+  const daemon = await serve({ stateRoot, packsRoot, runner });
   daemons.push(daemon);
-  await httpJson(daemon, "POST", "/packs/learning/install");
+  await httpJson(daemon, "POST", "/packs/bare/install");
   const packs = await httpJson(daemon, "GET", "/packs");
-  const workspaceId = packs.json.packs.find((p: { name: string }) => p.name === "learning").workspace.id;
+  const workspaceId = packs.json.packs.find((p: { name: string }) => p.name === "bare").workspace.id;
 
-  // The learning ingest flow has no tools registered in its T3 shape — this
-  // run exercises the real session plumbing; artifact extraction is verified
-  // by unit tests on extractArtifact (faux models can't emit tool calls).
-  const started = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", {
+  const started = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", {
     workspaceId,
-    inputs: { files: ["inbox/note.md"] },
+    inputs: {},
   });
   const run = await waitForRunStatus(daemon, started.json.runId, ["completed"]);
   assert.equal(run.status, "completed");

@@ -1,6 +1,6 @@
 # ingest: 喂文档 → 提炼 → 出处审查 → 入库
-# T3 skeleton: single ungated stage proving the vertical path. Gates land in
-# T4-T6, the watch trigger and batch semantics in T7.
+# T7: complete vertical path. watch trigger aggregates inbox files into one
+# Run; per-file state within the batch (T13 adds gate aggregation).
 name: ingest
 title: 知识录入
 triggers:
@@ -9,7 +9,28 @@ triggers:
       - name: files
         type: multi-file
         label: 选择要录入的文档
+  watch:
+    dir: inbox
+    extensions:
+      - .md
+      - .txt
 stages:
   - name: distill
-    skill: 学习包·提炼:把输入文档提炼为带出处的知识条目(markdown + frontmatter)
+    skill: 学习包·提炼:逐文件把输入文档提炼为带出处 frontmatter(source/source_hash)的知识条目,写入 wiki/
+    tools:
+      - write
+  - name: review
+    skill: 出处审查:检查每个条目的出处真实性,对每条提出结构化问题与推荐
     tools: []
+    gate:
+      artifacts:
+        expectedDirs:
+          - wiki
+      ask:
+        question: 这些条目的出处是否真实可靠?
+  - name: commit
+    skill: 落库:条目已过审查
+    tools: []
+    gate:
+      command:
+        name: learning/commit

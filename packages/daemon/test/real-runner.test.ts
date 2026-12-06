@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -9,7 +9,6 @@ import { RealPiRunner } from "../src/pi-runner-real.ts";
 import type { StartedDaemon } from "../src/server.ts";
 
 const repoRoot = join(new URL("../../..", import.meta.url).pathname);
-const vendoredPacksRoot = join(repoRoot, "packages", "packs");
 
 const daemons: StartedDaemon[] = [];
 const tempRoots: string[] = [];
@@ -59,16 +58,27 @@ async function waitForRunStatus(daemon: StartedDaemon, runId: number, statuses: 
 test("manual run through the REAL vendored-pi runner (faux model)", async () => {
   const stateRoot = mkdtempSync(join(tmpdir(), "capstan-t3-real-"));
   tempRoots.push(stateRoot);
+  // Real-runner session plumbing test: use a dedicated ungated single-stage
+  // pack so the test isn't coupled to the learning ingest flow's gates.
+  const packsRoot = mkdtempSync(join(tmpdir(), "capstan-real-pack-"));
+  tempRoots.push(packsRoot);
+  const packDir = join(packsRoot, "bare");
+  mkdirSync(join(packDir, "workflows"), { recursive: true });
+  writeFileSync(join(packDir, "pack.yml"), "name: bare\ntitle: Bare\nversion: 0.0.1\nassetDirs:\n  - wiki\n");
+  writeFileSync(
+    join(packDir, "workflows", "one.flow.yml"),
+    ["name: one", "title: One", "triggers:", "  manual:", "    inputs:", "stages:", "  - name: solo", "    skill: solo skill", "    tools: []"].join("\n"),
+  );
   const runner = new RealPiRunner({ fauxResponses: ["vendor smoke ok", "second stage ok"] });
-  const daemon = await serve({ stateRoot, packsRoot: vendoredPacksRoot, runner });
+  const daemon = await serve({ stateRoot, packsRoot, runner });
   daemons.push(daemon);
-  await httpJson(daemon, "POST", "/packs/learning/install");
+  await httpJson(daemon, "POST", "/packs/bare/install");
   const packs = await httpJson(daemon, "GET", "/packs");
-  const workspaceId = packs.json.packs.find((p: { name: string }) => p.name === "learning").workspace.id;
+  const workspaceId = packs.json.packs.find((p: { name: string }) => p.name === "bare").workspace.id;
 
-  const started = await httpJson(daemon, "POST", "/packs/learning/flows/ingest/runs", {
+  const started = await httpJson(daemon, "POST", "/packs/bare/flows/one/runs", {
     workspaceId,
-    inputs: { files: ["inbox/a.md"] },
+    inputs: {},
   });
   assert.equal(started.status, 202);
   const run = await waitForRunStatus(daemon, started.json.runId, ["completed"]);
