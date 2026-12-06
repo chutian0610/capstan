@@ -162,6 +162,19 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE runs ADD COLUMN budget_baseline INTEGER NOT NULL DEFAULT 0;
   `,
+  // 0009 — review records (T12: ADR-0003 — answers live in the DB, not git).
+  `
+  CREATE TABLE review_records (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    entry_path TEXT NOT NULL,
+    grade TEXT NOT NULL,
+    interval_days INTEGER NOT NULL,
+    ease REAL NOT NULL,
+    streak INTEGER NOT NULL,
+    answered_at TEXT NOT NULL
+  );
+  `,
 ];
 
 export type AskGateStatus = "open" | "approved" | "rejected";
@@ -407,6 +420,28 @@ export class Store {
       .prepare("SELECT MIN(queue_pos) AS m FROM runs WHERE status = 'queued'")
       .get() as { m: number | null };
     this.db.prepare("UPDATE runs SET queue_pos = ? WHERE id = ?").run((min.m ?? 0) - 1, runId);
+  }
+
+  /** Immediate per-answer persistence (user story 45): SM-2 applies at answer time. */
+  addReviewRecord(
+    runId: number,
+    entryPath: string,
+    grade: string,
+    outcome: { intervalDays: number; ease: number; streak: number },
+  ): void {
+    this.db
+      .prepare(
+        "INSERT INTO review_records (run_id, entry_path, grade, interval_days, ease, streak, answered_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(runId, entryPath, grade, outcome.intervalDays, outcome.ease, outcome.streak, new Date().toISOString());
+  }
+
+  listReviewRecords(runId: number): Array<{ id: number; runId: number; entryPath: string; grade: string; intervalDays: number; ease: number; streak: number; answeredAt: string }> {
+    return this.db
+      .prepare(
+        "SELECT id, run_id AS runId, entry_path AS entryPath, grade, interval_days AS intervalDays, ease, streak, answered_at AS answeredAt FROM review_records WHERE run_id = ? ORDER BY id",
+      )
+      .all(runId) as Array<{ id: number; runId: number; entryPath: string; grade: string; intervalDays: number; ease: number; streak: number; answeredAt: string }>;
   }
 
   /** Freeze the fresh-budget baseline: tokens before this point are prepaid. */

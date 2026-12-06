@@ -427,6 +427,15 @@ export class RunEngine {
             continue; // retryable: another session attempt
           }
         }
+        // Review gate (T12): the stage produced review questions; the run
+        // parks awaiting per-entry answers (POST /runs/:id/review-answer).
+        const reviewConfig = parseReviewGate(stage.gate);
+        if (reviewConfig) {
+          const reason = "awaiting review answers";
+          store.setStageRunStatus(stageRun.id, "parked", { attempts, lastGateReason: reason });
+          store.setParkedReason(runId, reason, "review");
+          return "parked";
+        }
         // Ask gate on this stage's output? (T5) The producing session's
         // structured question wins; the YML question text is the fallback.
         const askConfig = parseAskGate(stage.gate);
@@ -549,6 +558,12 @@ function renderUserMessage(inputs: Record<string, unknown>, approveNote?: string
     parts.push(`Inputs:\n${truncateForInjection(JSON.stringify(inputs, null, 2), 60_000)}`);
   }
   return parts.join("\n\n");
+}
+
+function parseReviewGate(gate: unknown): { questions?: string } | null {
+  const g = gate as { review?: unknown } | undefined;
+  if (!g || !g.review) return null;
+  return { questions: "questions" };
 }
 
 function parseAskGate(gate: unknown): { question?: string } | null {

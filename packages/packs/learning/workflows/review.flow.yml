@@ -1,0 +1,19 @@
+# review: 定时复习(主动回忆)——到期条目生成复习题,人作答自评三档,
+# SM-2 更新间隔;frontmatter 更新随 commit gate 进 git(ADR-0003)。
+# T12: manual + schedule 双入口;产题后必然 Parked 等人(设计内,不算放松条款例外)。
+name: review
+title: 复习
+triggers:
+  manual:
+    inputs:
+  schedule:
+    cron: 0 9 * * *
+stages:
+  - name: generate
+    skill: 学习包·复习:扫描到期条目(frontmatter due ≤ 今天),为每条生成主动回忆题;输出题目列表 artifact(reviews/questions.json)
+    tools:
+      - write
+    gate:
+      artifacts:
+        expectedDirs:
+          - reviews

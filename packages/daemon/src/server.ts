@@ -11,6 +11,7 @@ import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
 import { ScheduleTrigger, flowSchedule } from "./schedule-trigger.ts";
+import { applyGrade, frontmatterFor, parseReviewFrontmatter, NEW_CARD, type Grade } from "./sm2.ts";
 import { SseHub } from "./sse.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
 import type { RunRow, Store, WorkspaceRow } from "./store.ts";
@@ -320,6 +321,89 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
       },
     },
     {
+      // Review answer (T12, user stories 44-46): per-entry self-grade, SM-2
+      // applied immediately, frontmatter updated in the workspace file (goes
+      // to git via the commit gate; records stay in the DB per ADR-0003).
+      method: "POST",
+      pattern: "/runs/:id/review-answer",
+      handler: async (req, res, params) => {
+        const body = (await readJsonBody(req)) as { entry?: string; grade?: string } | undefined;
+        const entry = body?.entry;
+        const grade = body?.grade;
+        if (!entry || !grade || !["remembered", "fuzzy", "forgot"].includes(grade)) {
+          sendJson(res, 400, { error: "entry and grade (remembered|fuzzy|forgot) are required" });
+          return;
+        }
+        const runId = Number(params.id);
+        const run = store.getRun(runId);
+        if (!run || run.status !== "parked") {
+          sendJson(res, 409, { error: `run ${runId} is not awaiting review` });
+          return;
+        }
+        // Read current state from the entry's frontmatter (wiki/<name>.md).
+        const ws = store.getWorkspace(run.workspaceId)!;
+        const { readFileSync, writeFileSync, existsSync } = await import("node:fs");
+        const entryPath = join(ws.root, entry);
+        let state = NEW_CARD;
+        let content = "";
+        if (existsSync(entryPath)) {
+          content = readFileSync(entryPath, "utf8");
+          const fm = /^---\n([\s\S]*?)\n---/.exec(content);
+          if (fm) {
+            const fields: Record<string, unknown> = {};
+            for (const line of fm[1]!.split("\n")) {
+              const kv = /^([A-Za-z][A-Za-z0-9_]*):\s*(.*)$/.exec(line.trim());
+              if (kv) {
+                const v = kv[2]!.trim();
+                fields[kv[1]!] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+              }
+            }
+            state = parseReviewFrontmatter(fields);
+          }
+        }
+        const outcome = applyGrade(state, grade as Grade);
+        const fmFields = frontmatterFor(outcome, new Date());
+        store.addReviewRecord(runId, entry, grade, outcome);
+        // Rewrite frontmatter fields in the workspace file (due/intervalDays/ease/streak).
+        if (content) {
+          let updated = content;
+          for (const [key, value] of Object.entries(fmFields)) {
+            const re = new RegExp(`^(${key}:).*$', 'm`);
+            if (re.test(updated)) updated = updated.replace(new RegExp(`^(${key}:).*`, "m"), `$1 ${value}`);
+            else if (/^---\n/.test(updated)) updated = updated.replace(/^---\n/, `---\n${key}: ${value}\n`);
+          }
+          const streakRe = new RegExp(`^(streak:).*`, "m");
+          if (streakRe.test(updated)) updated = updated.replace(streakRe, `streak: ${outcome.streak}`);
+          else if (/^---\n/.test(updated)) updated = updated.replace(/^---\n/, `---\nstreak: ${outcome.streak}\n`);
+          writeFileSync(entryPath, updated);
+        }
+        sendJson(res, 200, { recorded: true, entry, grade, due: fmFields.due, intervalDays: fmFields.intervalDays });
+      },
+    },
+    {
+      // Finish the review run: all answered (or remaining skipped) → completed.
+      method: "POST",
+      pattern: "/runs/:id/review-finish",
+      handler: async (req, res, params) => {
+        const body = (await readJsonBody(req)) as { skipRemaining?: string[] } | undefined;
+        const runId = Number(params.id);
+        const run = store.getRun(runId);
+        if (!run || run.status !== "parked") {
+          sendJson(res, 409, { error: `run ${runId} is not awaiting review` });
+          return;
+        }
+        const skip = body?.skipRemaining ?? [];
+        const ws = store.getWorkspace(run.workspaceId)!;
+        // Skipped entries keep their schedule (no SM-2 update); mark in file? v1: no-op.
+        void skip;
+        void ws;
+        store.setRunStatus(runId, "completed", { finishedAt: new Date().toISOString() });
+        store.setParkedReason(runId, null);
+        store.setParkedTier(runId, null);
+        sendJson(res, 200, { completed: true, skipped: skip.length });
+      },
+    },
+    {
       // Cancel (user stories 6-7): queued/parked → cancelled immediately;
       // running → cooperative abort at the stage boundary.
       method: "POST",
@@ -422,6 +506,7 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
           inputs: JSON.parse(run.inputs),
           stages: store.listStageRuns(run.id),
           askGates: store.listAskGates(run.id),
+          reviewRecords: store.listReviewRecords(run.id),
         });
       },
     },
