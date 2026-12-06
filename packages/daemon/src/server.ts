@@ -11,6 +11,7 @@ import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
 import { ScheduleTrigger, flowSchedule } from "./schedule-trigger.ts";
+import { SseHub } from "./sse.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
 import type { RunRow, Store, WorkspaceRow } from "./store.ts";
 
@@ -107,6 +108,11 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     trigger.start();
     watchTriggers.push(trigger);
   };
+  // Startup recovery (user story 36): stages running when the previous
+  // process died are marked interrupted; their runs park for human resume.
+  const recovered = options.store.recoverInterruptedStages();
+  if (recovered > 0) console.error(`capstan: recovered ${recovered} interrupted stage(s) from previous process`);
+
   for (const ws of options.store.listWorkspaces()) {
     attachWatcher(ws.id);
     // v1: a workspace's flow with a declared schedule gets its trigger.
@@ -117,6 +123,8 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     }
   }
 
+  const hub = new SseHub({ store: options.store });
+
   const routes: Route[] = [
     ...debugRoutes(options.runner),
     ...systemRoutes(),
@@ -125,7 +133,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   ];
 
   const server = createServer((req, res) => {
-    void handle(routes, auth, req, res);
+    void handle(routes, auth, req, res, hub);
   });
   let closed = false;
 
@@ -153,6 +161,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
       closed = true;
       watchTriggers.forEach((t) => t.stop());
       scheduleTriggers.forEach((t) => t.stop());
+      hub.stop();
       return new Promise<void>((resolve, reject) => {
         server.close((error) => (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve()));
         options.store.close();
@@ -452,9 +461,21 @@ function systemRoutes(): Route[] {
 /** Routes reachable without the shared token. */
 const PUBLIC_PATHS = new Set(["/healthz"]);
 
-async function handle(routes: Route[], auth: TokenAuth, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handle(
+  routes: Route[],
+  auth: TokenAuth,
+  req: IncomingMessage,
+  res: ServerResponse,
+  sse?: SseHub,
+): Promise<void> {
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
+    if (sse && url.pathname === "/events" && (req.method ?? "GET") === "GET") {
+      // SSE is auth-protected like every other route (except healthz).
+      if (!auth.check(req, res)) return;
+      sse.addClient(req, res);
+      return;
+    }
     const isPublic = PUBLIC_PATHS.has(url.pathname);
     // Auth before 404: unauthenticated callers must not be able to enumerate
     // routes. Only the liveness probe is public.

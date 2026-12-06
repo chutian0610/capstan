@@ -20,8 +20,10 @@ export interface ScheduleOptions {
 export class ScheduleTrigger {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly fields: number[][] | null;
+  private readonly options: ScheduleOptions;
 
-  constructor(private readonly options: ScheduleOptions) {
+  constructor(options: ScheduleOptions) {
+    this.options = options;
     this.fields = parseCron(options.cron);
     if (!this.fields) {
       throw new Error(`schedule: unsupported cron expression "${options.cron}"`);

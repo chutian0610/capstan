@@ -425,6 +425,29 @@ export class Store {
     return true;
   }
 
+  /**
+   * Startup recovery (user story 36): running stages from a previous process
+   * can't still be running — mark them interrupted; their runs park red for
+   * a human resume (no auto-retry: restart storms would burn budget).
+   */
+  recoverInterruptedStages(): number {
+    const running = this.db
+      .prepare("SELECT id, run_id AS runId, name FROM stage_runs WHERE status = 'running'")
+      .all() as Array<{ id: number; runId: number; name: string }>;
+    const tx = this.db.transaction(() => {
+      for (const stage of running) {
+        this.db
+          .prepare("UPDATE stage_runs SET status = 'interrupted', finished_at = ?, last_gate_reason = ? WHERE id = ?")
+          .run(new Date().toISOString(), "daemon restarted mid-stage", stage.id);
+        this.db
+          .prepare("UPDATE runs SET status = 'parked', parked_reason = ?, parked_tier = NULL WHERE id = ? AND status IN ('running', 'queued')")
+          .run("daemon restarted during stage; resume to continue", stage.runId);
+      }
+    });
+    tx();
+    return running.length;
+  }
+
   setParkedTier(runId: number, tier: string | null): void {
     this.db.prepare("UPDATE runs SET parked_tier = ? WHERE id = ?").run(tier, runId);
   }
