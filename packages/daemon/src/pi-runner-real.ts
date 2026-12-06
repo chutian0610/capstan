@@ -13,7 +13,7 @@ import { fauxAssistantMessage, registerFauxProvider, type FauxProviderRegistrati
 import type { Model } from "@earendil-works/pi-ai";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import type { PiRunner, SessionEvent, SessionResult } from "./pi-runner.ts";
 
 export interface RealPiRunnerOptions {
@@ -47,20 +47,23 @@ export class RealPiRunner implements PiRunner {
     this.options = options;
   }
 
-  async runSession(options: { systemPrompt: string; userMessage: string; allowedTools: string[]; maxOutputTokens: number }): Promise<SessionResult> {
+  async runSession(options: { systemPrompt: string; userMessage: string; allowedTools: string[]; maxOutputTokens: number; workspaceRoot?: string }): Promise<SessionResult> {
     const { session, cleanup } = await this.createSession(options);
     try {
       const events: SessionEvent[] = [];
+      const artifacts: Array<{ path: string; content: string }> = [];
       session.subscribe((event: unknown) => {
         const mapped = mapSessionEvent(event);
         if (mapped) events.push(mapped);
+        // T6: extract artifacts from write-tool calls (the session's file
+        // production). Only whitelisted sessions even have write registered.
+        const extracted = extractArtifact(event, options.workspaceRoot);
+        if (extracted) artifacts.push(extracted);
       });
       await session.prompt(options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage);
       const finalText = session.getLastAssistantText?.() ?? extractFinalText(events);
       const usage = extractUsage(events);
-      // Artifact extraction from real tool calls lands with the write tool in
-      // T6; sessions without file tools legitimately produce none.
-      return { events, finalText, inputTokens: usage.input, outputTokens: usage.output, artifacts: [] };
+      return { events, finalText, inputTokens: usage.input, outputTokens: usage.output, artifacts };
     } finally {
       await cleanup();
     }
@@ -147,6 +150,23 @@ function mapSessionEvent(event: unknown): SessionEvent | null {
   }
   if (e.type === "agent_end") return { type: "session_end", reason: "completed" };
   return null;
+}
+
+/**
+ * Extract a produced file from a successful write-tool execution. Paths are
+ * resolved against the workspace root; anything escaping it is ignored (the
+ * write tool itself is cwd-confined, this is a second guard).
+ */
+function extractArtifact(event: unknown, workspaceRoot?: string): { path: string; content: string } | null {
+  if (!workspaceRoot) return null;
+  const e = event as { type?: string; toolName?: string; isError?: boolean; args?: { path?: string; content?: string } };
+  if (e.type !== "tool_execution_end" || e.toolName !== "write" || e.isError) return null;
+  const rel = e.args?.path;
+  const content = e.args?.content;
+  if (typeof rel !== "string" || typeof content !== "string") return null;
+  const resolved = resolve(workspaceRoot, rel);
+  if (!resolved.startsWith(resolve(workspaceRoot) + sep)) return null;
+  return { path: relative(workspaceRoot, resolved), content };
 }
 
 function extractFinalText(events: SessionEvent[]): string {

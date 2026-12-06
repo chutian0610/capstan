@@ -24,6 +24,8 @@ export interface SessionOptions {
   allowedTools: string[];
   /** Budget leash in tokens; the runner must respect it (T8 enforces hard). */
   maxOutputTokens: number;
+  /** Workspace root: anchors tool cwd and artifact extraction (T6). */
+  workspaceRoot?: string;
 }
 
 export interface SessionResult {

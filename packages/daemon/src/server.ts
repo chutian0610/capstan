@@ -143,6 +143,19 @@ function packRoutes(store: Store, packsRoot: string, workspacesRoot: string): Ro
         sendJson(res, 200, { workspaces: store.listWorkspaces().map(workspaceJson) });
       },
     },
+    {
+      // Asset index (ADR-0003): paths/hashes/fingerprints live in the DB.
+      method: "GET",
+      pattern: "/workspaces/:id/assets",
+      handler: async (_req, res, params) => {
+        const workspaceId = Number(params.id);
+        if (!store.getWorkspace(workspaceId)) {
+          sendJson(res, 404, { error: `workspace not found: ${workspaceId}` });
+          return;
+        }
+        sendJson(res, 200, { assets: store.listAssets(workspaceId) });
+      },
+    },
   ];
 }
 

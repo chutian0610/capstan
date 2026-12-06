@@ -1,5 +1,9 @@
 import { artifactsGate, retryDecision, type ArtifactCandidate, type GateVerdict } from "./gates.ts";
 import type { FlowDefinition, FlowStage } from "./flow.ts";
+import { commitGate, externalEditConflict, hashLocalFile, type CommitCandidate } from "./provenance.ts";
+import { gitCommitAll } from "./install.ts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, dirname } from "node:path";
 import type { PiRunner, SessionOptions } from "./pi-runner.ts";
 import type { Store } from "./store.ts";
 
@@ -188,6 +192,7 @@ export class RunEngine {
         userMessage: renderUserMessage(inputs, this.approveNoteByRun.get(runId)),
         allowedTools: stage.tools,
         maxOutputTokens: 4096, // Budget leash wiring lands in T8; per-session cap for now.
+        ...(workspaceRoot ? { workspaceRoot } : {}),
       };
       const result = await this.opts.runner.runSession(sessionOptions);
       this.approveNoteByRun.delete(runId);
@@ -199,6 +204,30 @@ export class RunEngine {
         ? artifactsGate(result.artifacts as ArtifactCandidate[], parseArtifactsGate(stage.gate))
         : ({ decision: "pass" } as GateVerdict);
       if (verdict.decision === "pass") {
+        // Command gate (T6): the TS escape hatch. learning/commit checks
+        // provenance and lands entries in fs + index + git. Rejection is
+        // physical: rejected candidates never reach the workspace store.
+        const commitConfig = parseCommitGate(stage.gate);
+        if (commitConfig) {
+          const commitOutcome = this.runCommitGate(runId, workspaceRoot, result.artifacts);
+          if (commitOutcome !== "pass") {
+            // External-edit conflicts park immediately: retrying can't help —
+            // the user must decide (user story 37-38).
+            if (commitOutcome.conflict) {
+              store.setStageRunStatus(stageRun.id, "parked", { attempts, lastGateReason: commitOutcome.reason });
+              store.setParkedReason(runId, commitOutcome.reason);
+              return "parked";
+            }
+            const retry = retryDecision(attempts, this.maxStageRetries);
+            if (retry.decision === "parked-fail") {
+              store.setStageRunStatus(stageRun.id, "parked", { attempts, lastGateReason: `${commitOutcome.reason}; ${retry.reason}` });
+              store.setParkedReason(runId, `${commitOutcome.reason}; ${retry.reason}`);
+              return "parked";
+            }
+            store.setStageRunStatus(stageRun.id, "failed", { attempts, lastGateReason: commitOutcome.reason });
+            continue; // retryable: another session attempt
+          }
+        }
         // Ask gate on this stage's output? (T5) The producing session's
         // structured question wins; the YML question text is the fallback.
         const askConfig = parseAskGate(stage.gate);
@@ -234,6 +263,74 @@ export class RunEngine {
       store.setStageRunStatus(stageRun.id, "failed", { attempts, lastGateReason: verdict.reason });
     }
   }
+
+  /**
+   * learning/commit command gate body: for each produced artifact, verify
+   * provenance against the entry's own frontmatter, write the file (never
+   * overwriting external edits), index it, and git commit the workspace.
+   * Returns "pass" or { reason, conflict } — conflict = external edit, parks
+   * immediately (user stories 18-19, 37, 40).
+   */
+  private runCommitGate(
+    runId: number,
+    workspaceRoot: string,
+    artifacts: Array<{ path: string; content: string }>,
+  ): "pass" | { reason: string; conflict: boolean } {
+    const store = this.opts.store;
+    const run = store.getRun(runId)!;
+    for (const artifact of artifacts) {
+      // The entry's frontmatter carries its own provenance; the gate hashes
+      // the declared source path/URL and compares against the recorded hash.
+      const declared = parseFrontmatterProvenance(artifact.content);
+      if (!declared) return { reason: `${artifact.path}: entry lacks source/source_hash frontmatter`, conflict: false };
+      const candidate: CommitCandidate = {
+        path: artifact.path,
+        content: artifact.content,
+        provenance: { kind: "local", path: declared.source, sourceHash: declared.sourceHash },
+      };
+      // Source content: the original file in the workspace inbox, if present.
+      const sourcePath = join(workspaceRoot, declared.source);
+      let sourceContent: string | null = null;
+      if (existsSync(sourcePath)) {
+        sourceContent = readFileSync(sourcePath, "utf8");
+      }
+      const verdict = commitGate(candidate, sourceContent);
+      if (verdict.decision === "reject") return { reason: `${artifact.path}: ${verdict.reason}`, conflict: false };
+      // External-edit check: never silently overwrite (user story 37).
+      const target = join(workspaceRoot, artifact.path);
+      if (existsSync(target)) {
+        const onDisk = readFileSync(target, "utf8");
+        if (externalEditConflict(artifact.content, onDisk)) {
+          return {
+            reason: `${artifact.path}: changed on disk during the run; not overwriting (user decides)`,
+            conflict: true,
+          };
+        }
+      }
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, artifact.content);
+      store.upsertAsset({
+        workspaceId: run.workspaceId,
+        path: artifact.path,
+        contentHash: hashLocalFile(artifact.path, artifact.content),
+        fingerprint: verdict.fingerprint,
+        schemaStatus: "valid",
+        runId,
+      });
+    }
+    if (artifacts.length > 0)
+      gitCommitAll(workspaceRoot, `capstan: run #${runId} committed ${artifacts.length} entr${artifacts.length === 1 ? "y" : "ies"}`);
+    return "pass";
+  }
+}
+
+function parseFrontmatterProvenance(content: string): { source: string; sourceHash: string } | null {
+  const match = /^---\n([\s\S]*?)\n---/.exec(content);
+  if (!match) return null;
+  const source = /^source:\s*(.+)$/m.exec(match[1]!)?.[1]?.trim();
+  const sourceHash = /^source_hash:\s*(.+)$/m.exec(match[1]!)?.[1]?.trim();
+  if (!source || !sourceHash) return null;
+  return { source, sourceHash };
 }
 
 function parseArtifactsGate(gate: unknown): Parameters<typeof artifactsGate>[1] {
@@ -257,4 +354,10 @@ function parseAskGate(gate: unknown): { question?: string } | null {
   const g = gate as { ask?: { question?: string } } | undefined;
   if (!g || !g.ask) return null;
   return { question: g.ask.question };
+}
+
+function parseCommitGate(gate: unknown): { command?: string } | null {
+  const g = gate as { command?: { name?: string } } | undefined;
+  if (!g || !g.command) return null;
+  return { command: g.command.name };
 }

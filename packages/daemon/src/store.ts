@@ -123,9 +123,35 @@ const MIGRATIONS: string[] = [
     answered_at TEXT
   );
   `,
+  // 0005 — asset index (T6: ADR-0003 — content in fs+git, index in DB).
+  `
+  CREATE TABLE assets (
+    id INTEGER PRIMARY KEY,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+    path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    schema_status TEXT NOT NULL DEFAULT 'unknown',
+    run_id INTEGER REFERENCES runs(id),
+    committed_at TEXT NOT NULL,
+    UNIQUE (workspace_id, path)
+  );
+  `,
 ];
 
 export type AskGateStatus = "open" | "approved" | "rejected";
+
+export interface AssetRow {
+  id: number;
+  workspaceId: number;
+  /** Workspace-relative path of the entry file. */
+  path: string;
+  contentHash: string;
+  fingerprint: string;
+  schemaStatus: string;
+  runId: number | null;
+  committedAt: string;
+}
 
 export interface AskGateRow {
   id: number;
@@ -398,6 +424,44 @@ export class Store {
     const gate = this.getAskGate(id);
     if (!gate || gate.status !== status) throw new Error(`ask gate ${id} is not open`);
     return gate;
+  }
+
+  // ---- assets (T6) ----
+
+  upsertAsset(asset: Omit<AssetRow, "id" | "committedAt">): AssetRow {
+    this.db
+      .prepare(
+        `INSERT INTO assets (workspace_id, path, content_hash, fingerprint, schema_status, run_id, committed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, path) DO UPDATE SET
+           content_hash = excluded.content_hash,
+           fingerprint = excluded.fingerprint,
+           schema_status = excluded.schema_status,
+           run_id = excluded.run_id,
+           committed_at = excluded.committed_at`,
+      )
+      .run(asset.workspaceId, asset.path, asset.contentHash, asset.fingerprint, asset.schemaStatus, asset.runId, new Date().toISOString());
+    return this.getAsset(asset.workspaceId, asset.path)!;
+  }
+
+  getAsset(workspaceId: number, path: string): AssetRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, workspace_id AS workspaceId, path, content_hash AS contentHash, fingerprint,
+                schema_status AS schemaStatus, run_id AS runId, committed_at AS committedAt
+         FROM assets WHERE workspace_id = ? AND path = ?`,
+      )
+      .get(workspaceId, path) as AssetRow | undefined;
+  }
+
+  listAssets(workspaceId: number): AssetRow[] {
+    return this.db
+      .prepare(
+        `SELECT id, workspace_id AS workspaceId, path, content_hash AS contentHash, fingerprint,
+                schema_status AS schemaStatus, run_id AS runId, committed_at AS committedAt
+         FROM assets WHERE workspace_id = ? ORDER BY path`,
+      )
+      .all(workspaceId) as AssetRow[];
   }
 
   close(): void {
