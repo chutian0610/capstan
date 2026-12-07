@@ -73,6 +73,16 @@ function loadPackModelOverrides(stateRoot: string): Record<string, { provider?: 
 
 /** `capstan serve` — start the daemon and print the token-embedded console URL. */
 export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> {
+  // The daemon is a long-lived single-writer service: one run's failure must
+  // not take the whole thing down. Unhandled rejections are logged and the
+  // process keeps serving — the engine already records per-run failures.
+  process.on("unhandledRejection", (reason) => {
+    console.error(`capstan: unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
+  });
+  process.on("uncaughtException", (error) => {
+    console.error(`capstan: uncaught exception: ${error.stack ?? error.message}`);
+  });
+
   const dir = stateDir(options.stateRoot);
   const token = options.token ?? dir.readSharedToken();
   const store = new Store(dir.dbPath);

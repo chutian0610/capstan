@@ -307,11 +307,20 @@ async function promptWithTimeout(
   timeoutMs: number,
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let aborted = false;
+  // The prompt promise keeps living after the timeout wins the race; aborting
+  // the session makes it reject — with nobody listening, that rejection would
+  // surface as an unhandled rejection and take the whole daemon down.
+  const prompt = session.prompt(text).catch((error: unknown) => {
+    if (aborted) return; // our own abort — the timeout below reports it
+    throw error;
+  });
   try {
     await Promise.race([
-      session.prompt(text),
+      prompt,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
+          aborted = true;
           void session.abort().catch(() => {});
           reject(new Error(`pi session exceeded ${Math.round(timeoutMs / 1000)}s and was aborted`));
         }, timeoutMs);

@@ -117,7 +117,44 @@ test("a session that never answers is aborted by the wall-clock limit, not left 
       /exceeded/,
     );
     assert.ok(Date.now() - started < 30_000, "the timeout fires promptly");
+    // The aborted prompt's rejection must not escape as an unhandled
+    // rejection — that used to take the whole daemon down.
+    await new Promise((r) => setTimeout(r, 200));
   } finally {
+    await new Promise<void>((resolve) => blackhole.close(() => resolve()));
+  }
+});
+
+test("an aborted session leaves no unhandled rejection behind", async () => {
+  const seen: unknown[] = [];
+  const onUnhandled = (reason: unknown) => seen.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  const blackhole = createServer(() => {
+    /* never answers */
+  });
+  await new Promise<void>((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
+  const port = (blackhole.address() as { port: number }).port;
+  try {
+    const runner = new RealPiRunner({
+      providerKeys: { keys: new Map([["magpie", "key"]]), for: () => "key" },
+      customGateways: { magpie: `http://127.0.0.1:${port}/v1` },
+      sessionTimeoutMs: 300,
+    });
+    await assert.rejects(() =>
+      runner.runSession({
+        systemPrompt: "no answer",
+        userMessage: "hello",
+        allowedTools: [],
+        maxOutputTokens: 16,
+        provider: "magpie",
+        model: "never",
+      }),
+    );
+    // Give the aborted session a moment to settle.
+    await new Promise((r) => setTimeout(r, 400));
+    assert.deepEqual(seen, [], "the aborted session left no unhandled rejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     await new Promise<void>((resolve) => blackhole.close(() => resolve()));
   }
 });
