@@ -5,71 +5,203 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>capstan 控制台</title>
 <style>
+  /* 航海夜航:墨蓝夜 + 羊皮纸 + 黄铜/信号灯。缆绳行 = 一条 Run。 */
   :root {
-    --bg: #101418; --panel: #1a2027; --border: #2a323c; --text: #d7dde4;
-    --muted: #8b98a5; --accent: #4da3ff; --ok: #3fb96f; --warn: #e0a93e;
-    --err: #e05b5b; --parked: #c58cff;
+    --sea:        #0E1418;   /* 墨蓝夜 */
+    --sea-deep:   #0A0F12;   /* 更深的水下 */
+    --paper:      #E9E3D3;   /* 羊皮纸 */
+    --paper-dim:  #B9B2A2;   /* 风化的字 */
+    --haze:       #7E8C93;   /* 海雾 */
+    --brass:      #C9A227;   /* 黄铜:等裁决 */
+    --signal:     #4FA97A;   /* 信号绿:完成 */
+    --flare:      #D2604A;   /* 信号红:失败 */
+    --rope:       #5A5346;   /* 麻缆 */
+    --ink:        #101418;   /* 纸上的墨 */
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Songti SC", "Noto Serif CJK SC", Georgia, serif;
+    --sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-    font: 14px/1.5 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }
-  header { display: flex; align-items: center; gap: 16px; padding: 10px 16px;
-    background: var(--panel); border-bottom: 1px solid var(--border); }
-  header h1 { font-size: 16px; margin: 0; }
-  header .live { font-size: 12px; color: var(--muted); }
-  header .live.on { color: var(--ok); }
-  nav { display: flex; gap: 4px; margin-left: auto; }
-  nav button { background: none; border: 1px solid transparent; color: var(--muted);
-    padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
-  nav button.active { color: var(--text); border-color: var(--border); background: var(--bg); }
-  nav button .badge { display: inline-block; min-width: 18px; padding: 0 5px;
-    border-radius: 9px; background: var(--parked); color: #14101a;
-    font-size: 11px; font-weight: 600; margin-left: 4px; }
-  main { padding: 16px; max-width: 1100px; margin: 0 auto; }
-  .card { background: var(--panel); border: 1px solid var(--border);
-    border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
-  .card h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .grow { flex: 1; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 8px;
-    border-bottom: 1px solid var(--border); }
-  td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  tr:last-child td { border-bottom: none; }
-  .status { display: inline-block; padding: 1px 8px; border-radius: 9px;
-    font-size: 12px; font-weight: 600; }
-  .status.running { background: #1c3550; color: var(--accent); }
-  .status.queued { background: #263242; color: var(--muted); }
-  .status.completed { background: #173527; color: var(--ok); }
-  .status.parked { background: #2d2340; color: var(--parked); }
-  .status.failed, .status.rejected { background: #3d2020; color: var(--err); }
-  .status.cancelled, .status.interrupted { background: #3a3324; color: var(--warn); }
-  button.act { background: var(--bg); border: 1px solid var(--border); color: var(--text);
-    padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
-  button.act:hover { border-color: var(--accent); color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1620; font-weight: 600; }
-  button.danger:hover { border-color: var(--err); color: var(--err); }
-  input, select, textarea { background: var(--bg); border: 1px solid var(--border);
-    color: var(--text); padding: 6px 10px; border-radius: 6px; font: inherit; }
-  textarea { width: 100%; min-height: 60px; resize: vertical; }
-  .muted { color: var(--muted); font-size: 12px; }
-  .mono { font-family: ui-monospace, monospace; font-size: 12px; }
-  pre { background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px; overflow: auto; max-height: 300px; font-size: 12px; white-space: pre-wrap; }
-  .stages { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
-  .stage { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--border);
-    font-size: 12px; color: var(--muted); }
-  .stage.running { color: var(--accent); border-color: var(--accent); }
-  .stage.completed { color: var(--ok); border-color: var(--ok); }
-  .stage.parked, .stage.failed, .stage.interrupted { color: var(--err); border-color: var(--err); }
-  .empty { color: var(--muted); text-align: center; padding: 24px 0; }
-  details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
-  form label { display: block; margin: 8px 0 2px; font-size: 13px; color: var(--muted); }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--sea); color: var(--paper);
+    font: 15px/1.65 var(--sans);
+    /* 极细的纵向纹理:水面的光，不是装饰 */
+    background-image: radial-gradient(ellipse 120% 60% at 50% -10%, #16222a 0%, var(--sea) 62%);
+    min-height: 100vh;
+  }
+  ::selection { background: var(--brass); color: var(--ink); }
+
+  /* ---- 顶栏:航标，不设卡片 ---- */
+  header {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 18px;
+    padding: 14px 20px 0; border-bottom: 1px solid var(--rope);
+  }
+  header h1 {
+    font: 600 21px/1.2 var(--serif); margin: 0; letter-spacing: .02em;
+  }
+  header h1 .mark { color: var(--brass); display: inline-flex; vertical-align: -1px; }
+  .live { font-size: 12px; color: var(--haze); letter-spacing: .04em; }
+  .live.on { color: var(--signal); }
+  .live.on::before { content: "● "; }
+  nav { display: flex; gap: 2px; margin-left: auto; align-self: stretch; }
+  nav button {
+    background: none; border: 0; border-bottom: 2px solid transparent;
+    color: var(--haze); padding: 10px 12px 8px; cursor: pointer;
+    font: 13px/1 var(--sans); letter-spacing: .03em;
+  }
+  nav button:hover { color: var(--paper); }
+  nav button.active { color: var(--paper); border-bottom-color: var(--brass); }
+  nav button:focus-visible { outline: 2px solid var(--brass); outline-offset: -2px; }
+  .badge {
+    display: inline-block; min-width: 17px; padding: 0 4px; margin-left: 5px;
+    border-radius: 2px; background: var(--brass); color: var(--ink);
+    font: 700 11px/16px var(--mono); text-align: center;
+  }
+  main { padding: 22px 20px 64px; max-width: 720px; margin: 0 auto; }
+
+  /* ---- 视图标题:日志页头，衬线 ---- */
+  .heading {
+    display: flex; align-items: baseline; gap: 12px;
+    margin: 0 0 4px; font: 600 22px/1.3 var(--serif);
+  }
+  .heading .count { font: 12px/1 var(--mono); color: var(--haze); }
+  .sub { color: var(--haze); font-size: 13px; margin: 0 0 18px; max-width: 62ch; }
+
+  /* ---- 缆绳行:一条 Run = 一根缆 ---- */
+  .rope {
+    display: flex; align-items: center; gap: 12px;
+    padding: 11px 0; border-bottom: 1px solid var(--rope);
+  }
+  .rope:last-child { border-bottom: 0; }
+  .bollard { width: 4px; height: 30px; border-radius: 1px; background: var(--haze); flex: none; }
+  .rope[data-state="parked"] .bollard { background: var(--brass); }
+  .rope[data-state="completed"] .bollard { background: var(--signal); }
+  .rope[data-state="failed"] .bollard,
+  .rope[data-state="rejected"] .bollard { background: var(--flare); }
+  .rope[data-state="running"] .bollard { background: var(--paper); }
+  .rope-id { color: var(--haze); flex: none; width: 34px; }
+  .rope-main { flex: 1 1 200px; min-width: 0; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .rope-flow { font-weight: 600; }
+  .rope-note { color: var(--paper-dim); font-size: 13.5px; flex-basis: 100%; }
+  .rope-note:empty { display: none; }
+  .rope-meta { display: flex; gap: 14px; color: var(--haze); font: 12px var(--mono); flex: none; }
+  .rope-actions { display: flex; gap: 6px; flex: none; }
+
+  /* ---- 状态灯:点 + 词，不是彩色胶囊 ---- */
+  .lamp { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+  .lamp::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--haze); flex: none; }
+  .lamp.completed::before { background: var(--signal); }
+  .lamp.parked::before { background: var(--brass); box-shadow: 0 0 0 3px rgba(201,162,39,.16); }
+  .lamp.failed::before, .lamp.rejected::before { background: var(--flare); }
+  .lamp.running::before { background: var(--paper); }
+  .lamp.queued::before { background: var(--haze); }
+  /* 状态灯在前:状态比名字更先被读到 */
+  .rope-main .lamp { order: -1; }
+
+  /* ---- 待审:唯一的亮块，像待签的文书 ---- */
+  .gate {
+    background: var(--paper); color: var(--ink);
+    padding: 16px 18px; border-radius: 3px; margin-bottom: 14px;
+    border-left: 4px solid var(--brass);
+  }
+  .gate h3 { margin: 0 0 2px; font: 600 16px/1.4 var(--serif); }
+  .gate .ask { margin: 10px 0 12px; font-size: 15.5px; line-height: 1.55; }
+  .gate .rec { color: #6b5f2a; font-size: 13px; }
+  .gate .meta { display: flex; flex-wrap: wrap; gap: 14px; color: #6d6a61; font-size: 12px; }
+  .gate textarea {
+    background: #f3efe4; color: var(--ink); border: 1px solid #c9c2ae;
+    border-radius: 2px; padding: 7px 9px; font: 14px/1.5 var(--sans);
+    width: 100%; min-height: 46px; resize: vertical;
+  }
+  .gate textarea::placeholder { color: #9a9484; }
+  .gate-actions { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+
+  /* ---- 按钮:幽灵为主，黄铜只给一个主动作 ---- */
+  button.act {
+    background: none; border: 1px solid var(--rope); color: var(--paper-dim);
+    padding: 5px 12px; border-radius: 2px; cursor: pointer; font: 13px/1.4 var(--sans);
+  }
+  button.act:hover { border-color: var(--paper-dim); color: var(--paper); }
+  button.act:focus-visible { outline: 2px solid var(--brass); outline-offset: 1px; }
+  button.primary { background: var(--brass); border-color: var(--brass); color: var(--ink); font-weight: 600; }
+  button.primary:hover { background: #dbb32c; border-color: #dbb32c; color: var(--ink); }
+  button.danger:hover { border-color: var(--flare); color: var(--flare); }
+  .gate button.primary { color: var(--ink); }
+  .gate button.primary:hover { background: #b8901f; border-color: #b8901f; }
+
+  /* ---- stage 链:串珠 ---- */
+  .beads { display: flex; align-items: center; flex-wrap: wrap; margin: 10px 0 2px; }
+  .bead { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--haze); }
+  .bead::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--rope); flex: none; }
+  .bead::after { content: ""; width: 20px; height: 1px; background: var(--rope); margin: 0 7px 0 2px; }
+  .bead:last-child::after { display: none; }
+  .bead.completed::before { background: var(--signal); }
+  .bead.completed { color: var(--paper-dim); }
+  .bead.running::before { background: var(--paper); }
+  .bead.parked::before { background: var(--brass); }
+  .bead.parked { color: var(--brass); }
+  .bead.failed::before, .bead.interrupted::before { background: var(--flare); }
+  .bead.failed, .bead.interrupted { color: var(--flare); }
+
+  /* ---- 明细:日志的展开，不是一张新卡片 ---- */
+  .panel { margin: 18px 0 0 46px; padding: 0 0 0 16px; border-left: 1px solid var(--rope); }
+  .panel h2 { margin: 0 0 8px; font: 600 18px/1.3 var(--serif); }
+  details { margin: 8px 0; }
+  details summary {
+    cursor: pointer; color: var(--paper-dim); font-size: 13px;
+    padding: 3px 0; list-style: none;
+  }
+  details summary::before { content: "▸ "; color: var(--haze); }
+  details[open] summary::before { content: "▾ "; }
+  details summary:hover { color: var(--paper); }
+  pre {
+    background: var(--sea-deep); border: 1px solid var(--rope); border-radius: 2px;
+    padding: 10px 12px; overflow: auto; max-height: 320px;
+    font: 12px/1.6 var(--mono); white-space: pre-wrap; color: var(--paper-dim);
+  }
+
+  /* ---- 表单 ---- */
+  .pack { border-bottom: 1px solid var(--rope); padding: 14px 0; }
+  .pack:last-child { border-bottom: 0; }
+  .pack-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .pack-head strong { font: 600 16px/1.4 var(--serif); }
+  .pack-head .muted { margin-left: auto; }
+  .flow { border-top: 1px dashed var(--rope); margin-top: 12px; padding-top: 12px; }
+  .flow-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .flow-head .chain { color: var(--haze); font-size: 12.5px; }
+  form.starter { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+  form.starter label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--haze); }
+  input, select {
+    background: var(--sea-deep); border: 1px solid var(--rope); color: var(--paper);
+    padding: 7px 10px; border-radius: 2px; font: 14px/1.4 var(--sans); min-width: 180px;
+  }
+  input::placeholder { color: #5c686e; }
+  input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brass); outline-offset: -1px; }
+
+  .muted { color: var(--haze); font-size: 12.5px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .empty {
+    border-left: 3px solid var(--rope); padding: 14px 0 14px 16px; color: var(--haze);
+    max-width: 62ch;
+  }
+  .empty strong { color: var(--paper-dim); font-weight: 500; }
+
+  @media (max-width: 640px) {
+    .rope { flex-wrap: wrap; row-gap: 4px; padding: 12px 0; }
+    .rope-main { flex-basis: 100%; order: 2; }
+    .rope-actions { order: 3; margin-left: auto; }
+    .rope-meta { order: 4; width: 100%; justify-content: flex-start; }
+    nav { width: 100%; margin-left: 0; order: 3; }
+    header { padding-bottom: 0; }
+    .panel { margin-left: 12px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>⚓ capstan</h1>
+  <h1><span class="mark" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="5" r="2.2"/><path d="M12 7.2V21M12 21c-4.5 0-8-2.6-9.2-6.2M12 21c4.5 0 8-2.6 9.2-6.2M12 10.5c-2 0-3.4 1.4-3.4 3.1M12 10.5c2 0 3.4 1.4 3.4 3.1"/></svg></span> capstan</h1>
   <span class="live" id="live">连接中…</span>
   <nav>
     <button data-view="pending" id="nav-pending">待审<span class="badge" id="badge-pending" hidden>0</span></button>
@@ -87,6 +219,36 @@ const $live = document.getElementById("live");
 let view = "pending";
 const cache = { packs: [], runs: [], pending: [], schedules: [] };
 
+// 状态词:从使用者的语言出发，不用引擎内部词
+const STATUS_TEXT = {
+  queued: "排队", running: "推进中", completed: "完成", parked: "等你",
+  failed: "失败", rejected: "驳回", cancelled: "已取消", interrupted: "被中断",
+};
+const statusText = (s) => STATUS_TEXT[s] ?? s;
+
+/**
+ * 引擎的 parkedReason 是权威原文，但多数读者要的是"发生了什么"。
+ * 只翻译引擎已知的固定句式，未知的一律原样透出——不猜、不美化。
+ */
+const REASON_TEXT = [
+  [/^no artifacts produced; stage failed after (\d+) attempts$/, "这个 Stage 试了 $1 次，没产出文件，门没放行"],
+  [/^no artifacts produced$/, "没有产出文件"],
+  [/stage failed after (\d+) attempts/, "试了 $1 次仍没过门"],
+  [/^needs-human:\s*/, "要你判断:"],
+  [/^ask:\s*/, "要你回答:"],
+  [/awaiting ask answers/, "等你的答案"],
+  [/^awaiting review answers/, "等你复习打分"],
+  [/restarted/, "daemon 重启时被中断，等你续跑"],
+  [/run budget/, "超出本次的 token 预算，等你放行"],
+];
+function reasonText(raw) {
+  if (!raw) return "";
+  for (const [re, cn] of REASON_TEXT) {
+    if (re.test(raw)) return raw.replace(re, cn);
+  }
+  return raw;
+}
+
 // ---- API helpers: token via query string (shared-token URL, spec §网络绑定) ----
 async function api(path, options = {}) {
   const sep = path.includes("?") ? "&" : "?";
@@ -99,15 +261,15 @@ async function api(path, options = {}) {
 }
 
 // ---- SSE:实时状态(run/stage 转变即刷新当前视图) ----
-// pending 视图不自动重渲染:用户逐卡作答时,全量重绘会替换正在编辑的卡片
+// pending 视图不自动重渲染:用户逐卡作答时，全量重绘会替换正在编辑的卡片
 // (竞态丢点击)。待审列表的更新由作答后的乐观移除 + 切视图时刷新完成。
 function connectSse() {
   const es = new EventSource(`/events?token=${encodeURIComponent(token)}`);
-  es.addEventListener("hello", () => { $live.textContent = "● 实时"; $live.classList.add("on"); });
+  es.addEventListener("hello", () => { $live.textContent = "实时"; $live.classList.add("on"); });
   es.addEventListener("run", () => {
     if (view !== "pending") refresh();
     else {
-      // 只更新角标与数据缓存,不动正在作答的卡片 DOM。
+      // 只更新角标与数据缓存，不动正在作答的卡片 DOM。
       api("/pending").then((p) => {
         cache.pending = p.pending;
         const badge = document.getElementById("badge-pending");
@@ -116,7 +278,7 @@ function connectSse() {
       }).catch(() => {});
     }
   });
-  es.onerror = () => { $live.textContent = "○ 重连中…"; $live.classList.remove("on"); };
+  es.onerror = () => { $live.textContent = "重连中"; $live.classList.remove("on"); };
 }
 
 async function refresh() {
@@ -128,23 +290,25 @@ async function refresh() {
     renderScheduleFromFlows();
     render();
   } catch (e) {
-    $main.innerHTML = `<div class="card"><div class="empty">加载失败:${e.message}</div></div>`;
+    $main.innerHTML = `<div class="empty"><strong>控制台读不到 daemon。</strong><br>${esc(e.message)}</div>`;
   }
 }
 
-// ---- 视图:待审(首页角标 + Parked 待办列表,spec §无人值守通知) ----
+// ---- 视图:待审(首页角标 + Parked 待办列表,spec §无人值守通知） ----
 function renderPending() {
   const p = cache.pending;
-  if (p.length === 0) { return `<div class="card"><div class="empty">没有待审卡点 — 引擎在推进,人有空再看。</div></div>`; }
-  return p.map((g) => `
-    <div class="card" data-gate="${g.gateId}" data-run="${g.runId}">
-      <div class="row"><strong>Run #${g.runId}</strong><span class="muted">${g.flowName}</span>
-        <span class="muted">stage: ${g.stageIndex}</span><span class="grow"></span>
-        <span class="muted">${g.createdAt?.slice(0, 16).replace("T", " ") ?? ""}</span></div>
-      <p style="margin: 8px 0">${esc(g.question)}
-        ${g.recommended ? `<span class="muted">(推荐:${esc(g.recommended)})</span>` : `<span class="status failed">needs-human</span>`}</p>
-      <div class="row">
-        <textarea placeholder="修改备注(可选,注入下一 Stage)" data-note></textarea>
+  if (p.length === 0) {
+    return `<div class="heading">待审</div>
+      <div class="empty"><strong>没有需要你裁决的卡点。</strong><br>引擎自己在推进，有事再来。</div>`;
+  }
+  const head = `<div class="heading">待审<span class="count">${p.length} 个卡点</span></div>`;
+  return head + p.map((g) => `
+    <div class="gate" data-gate="${g.gateId}" data-run="${g.runId}">
+      <h3>${esc(g.question)}</h3>
+      <div class="meta"><span>Run #${g.runId}</span><span>${esc(g.flowName)}</span><span>stage ${g.stageIndex}</span><span>${(g.createdAt ?? "").slice(5, 16).replace("T", " ")}</span></div>
+      ${g.recommended ? `<div class="rec">模型建议:${esc(g.recommended)}</div>` : `<div class="rec">模型给不出建议，请你判断</div>`}
+      <textarea placeholder="修改备注(可选，会注入下一 Stage)" data-note></textarea>
+      <div class="gate-actions">
         <button class="act primary" data-decide="approve">批准</button>
         <button class="act danger" data-decide="reject">驳回</button>
       </div>
@@ -153,61 +317,76 @@ function renderPending() {
 
 // ---- 视图:Run(列表 + 详情展开:stage 链、门、预算、操作) ----
 function renderRuns() {
-  if (cache.runs.length === 0) return `<div class="card"><div class="empty">还没有 Run。到「包」视图发起一个。</div></div>`;
+  if (cache.runs.length === 0) {
+    return `<div class="heading">Run</div>
+      <div class="empty"><strong>还没有跑过流程。</strong><br>到「包」装一个，再从包的表单发起。</div>`;
+  }
+  const head = `<div class="heading">Run<span class="count">${cache.runs.length} 次</span></div>`;
   const rows = [...cache.runs].reverse().map((r) => `
-    <tr data-run="${r.id}">
-      <td class="mono">#${r.id}</td>
-      <td>${esc(r.flowName)}</td>
-      <td><span class="status ${r.status}">${r.status}</span></td>
-      <td>${r.parkedReason ? `<span class="muted">${esc(r.parkedReason)}</span>` : ""}</td>
-      <td class="mono muted">${fmtTokens(r)}</td>
-      <td class="muted">${(r.createdAt ?? "").slice(5, 16).replace("T", " ")}</td>
-      <td>
-        <button class="act" data-detail="${r.id}">详情</button>
+    <div class="rope" data-run="${r.id}" data-state="${r.status}">
+      <span class="bollard"></span>
+      <span class="rope-id mono">#${r.id}</span>
+      <span class="rope-main">
+        <span class="lamp ${r.status}">${statusText(r.status)}</span>
+        <span class="rope-flow">${esc(r.flowName)}</span>
+        ${r.parkedReason ? `<div class="rope-note" title="${esc(r.parkedReason)}">${esc(reasonText(r.parkedReason))}</div>` : ""}
+      </span>
+      <span class="rope-meta"><span>${fmtTokens(r)}</span><span>${(r.createdAt ?? "").slice(5, 16).replace("T", " ")}</span></span>
+      <span class="rope-actions">
+        <button class="act" data-detail="${r.id}">明细</button>
         ${!isTerminal(r.status) ? `<button class="act danger" data-cancel="${r.id}">取消</button>` : ""}
         ${r.status === "parked" ? `<button class="act" data-resume="${r.id}">续跑</button>` : ""}
-      </td>
-    </tr>`).join("");
-  return `<div class="card"><h2>Run</h2><table>
-    <tr><th>#</th><th>flow</th><th>状态</th><th>卡点</th><th>token</th><th>创建</th><th></th></tr>
-    ${rows}</table></div><div id="run-detail"></div>`;
+      </span>
+    </div>`).join("");
+  return head + rows + `<div id="run-detail"></div>`;
 }
 
 async function showRunDetail(runId) {
   const box = document.getElementById("run-detail");
+  if (!box) return;
   const run = await api(`/runs/${runId}`);
   const snap = run.flowSnapshot;
   box.innerHTML = `
-    <div class="card">
-      <h2>Run #${run.id} — ${esc(run.flowName)} <span class="status ${run.status}">${run.status}</span></h2>
-      <div class="stages">${snap.stages.map((s, i) => {
+    <div class="panel">
+      <h2>Run #${run.id} ${esc(run.flowName)} <span class="lamp ${run.status}">${statusText(run.status)}</span></h2>
+      <div class="beads">${snap.stages.map((s, i) => {
         const row = run.stages.find((x) => x.stageIndex === i);
-        return `<span class="stage ${row?.status ?? ""}" title="${row?.lastGateReason ?? ""}">${s.name}${row ? `·${row.status}` : ""}</span>`;
+        return `<span class="bead ${row?.status ?? ""}" title="${esc(row?.lastGateReason ?? "")}">${esc(s.name)}</span>`;
       }).join("")}</div>
-      ${run.parkedReason ? `<p><span class="status parked">Parked</span> ${esc(run.parkedReason)}</p>` : ""}
+      ${run.parkedReason ? `<p class="rope-note">${esc(reasonText(run.parkedReason))}<br><span class="muted">引擎原话:${esc(run.parkedReason)}</span></p>` : ""}
       <details><summary>输入</summary><pre>${esc(JSON.stringify(run.inputs, null, 2))}</pre></details>
-      <details><summary>stage 记录(attempts / 门原因)</summary><pre>${esc(JSON.stringify(run.stages, null, 2))}</pre></details>
+      <details><summary>stage 记录(尝试次数 / 门的原因)</summary><pre>${esc(JSON.stringify(run.stages, null, 2))}</pre></details>
       ${run.askGates?.length ? `<details><summary>ask 门(${run.askGates.length})</summary><pre>${esc(JSON.stringify(run.askGates, null, 2))}</pre></details>` : ""}
-      <div class="row" style="margin-top:8px">
-        <span class="muted">workspace #${run.workspaceId}</span>
-        <button class="act" data-assets="${run.workspaceId}">资产索引</button>
-        <div id="assets-box" class="grow"></div>
-      </div>
+      <details><summary>资产索引(workspace #${run.workspaceId})</summary><pre id="assets-box">读取中…</pre></details>
     </div>`;
+  // 资产随明细一起取，不再单独点按钮
+  try {
+    const { assets } = await api(`/workspaces/${run.workspaceId}/assets`);
+    const target = document.getElementById("assets-box");
+    if (target) {
+      target.textContent = assets.length
+        ? assets.map((a) => `${a.path}   ${a.fingerprint}`).join("\n")
+        : "这个 workspace 还没有落库资产";
+    }
+  } catch {
+    const target = document.getElementById("assets-box");
+    if (target) target.textContent = "资产索引读取失败";
+  }
 }
 
 // ---- 视图:包(安装 + entry flow 表单发起) ----
 function renderPacks() {
-  return cache.packs.map((p) => `
-    <div class="card" data-pack="${esc(p.name)}">
-      <div class="row">
-        <strong>${esc(p.title)}</strong><span class="muted mono">${esc(p.name)}@${esc(p.version)}</span>
-        <span class="grow"></span>
-        ${p.installed
-          ? `<span class="muted">workspace #${p.workspace.id}</span>`
-          : `<button class="act primary" data-install="${esc(p.name)}">安装</button>`}
+  const head = `<div class="heading">包<span class="count">${cache.packs.length} 个</span></div>
+    <p class="sub">包声明工作流，引擎照声明执行。装一个包，就会在状态目录里实例化一个 workspace。</p>`;
+  return head + cache.packs.map((p) => `
+    <div class="pack" data-pack="${esc(p.name)}">
+      <div class="pack-head">
+        <strong>${esc(p.title)}</strong>
+        <span class="muted mono">${esc(p.name)} ${esc(p.version)}</span>
+        <span class="muted">${p.installed ? `workspace #${p.workspace.id}` : ""}</span>
+        ${p.installed ? "" : `<button class="act primary" data-install="${esc(p.name)}">安装</button>`}
       </div>
-      ${p.installed ? `<div id="flows-${esc(p.name)}" style="margin-top:10px"></div>` : ""}
+      ${p.installed ? `<div id="flows-${esc(p.name)}"></div>` : ""}
     </div>`).join("");
 }
 
@@ -216,14 +395,16 @@ async function loadFlows(packName) {
   if (!box) return;
   const { flows } = await api(`/packs/${packName}/flows`);
   box.innerHTML = flows.map((f) => `
-    <div style="border-top:1px solid var(--border);padding-top:8px;margin-top:8px">
-      <div class="row"><strong>${esc(f.title)}</strong><span class="muted mono">${esc(f.name)}</span>
-        <span class="muted">${f.stages.join(" → ")}</span></div>
-      <form data-startflow="${esc(packName)}" data-flow="${esc(f.name)}" class="row" style="margin-top:6px">
+    <div class="flow">
+      <div class="flow-head">
+        <strong>${esc(f.title)}</strong>
+        <span class="chain">${f.stages.map(esc).join(" → ")}</span>
+      </div>
+      <form data-startflow="${esc(packName)}" data-flow="${esc(f.name)}" class="starter">
         ${(f.manualInputs ?? []).map((inp) => `
           <label>${esc(inp.label ?? inp.name)}
             ${inp.type === "multi-file" || inp.type === "files"
-              ? `<input name="${esc(inp.name)}" type="text" placeholder="逗号分隔路径(inbox/a.md,…)">`
+              ? `<input name="${esc(inp.name)}" type="text" placeholder="逗号分隔，如 inbox/a.md,inbox/b.md">`
               : `<input name="${esc(inp.name)}" type="text">`}
           </label>`).join("")}
         <button class="act primary" type="submit">发起 Run</button>
@@ -234,7 +415,7 @@ async function loadFlows(packName) {
 // ---- 视图:定时(entry flow 的 schedule cron) ----
 let schedules = [];
 function renderScheduleFromFlows() {
-  // GET /packs/:name/flows 不含 trigger 明细;从缓存的 flow 列表读取不可行,
+  // GET /packs/:name/flows 不含 trigger 明细;从缓存的 flow 列表读取不可行，
   // v1 页面从 run snapshot 无法拿到 cron —— 直接读包 flows,标出有 schedule 的。
   schedules = [];
   for (const p of cache.packs) {
@@ -243,10 +424,18 @@ function renderScheduleFromFlows() {
   }
 }
 function renderSchedule() {
-  if (schedules.length === 0) return `<div class="card"><div class="empty">没有已安装的包。</div></div>`;
-  return `<div class="card"><h2>定时触发</h2>${schedules.map((s) => `
-    <div class="row"><strong>${esc(s.pack)}</strong><span class="muted">${esc(s.note)}</span></div>`).join("")}
-  <p class="muted">到期 Run 由引擎发起;ask 门照常 Parked 到这里。cron 语法见各包 workflows/*.flow.yml。</p></div>`;
+  if (schedules.length === 0) {
+    return `<div class="heading">定时</div>
+      <div class="empty"><strong>还没有装包。</strong><br>装了包，daemon 启动时会把它的 schedule 挂上。</div>`;
+  }
+  return `<div class="heading">定时</div>
+    <p class="sub">到点由 daemon 自己发起 Run;机器门自动过，ask 门照旧停在这里等你。cron 语法见各包的 workflows/*.flow.yml。</p>` +
+    schedules.map((s) => `
+      <div class="rope">
+        <span class="bollard" style="background:var(--rope)"></span>
+        <span class="rope-main"><span class="rope-flow">${esc(s.pack)}</span></span>
+        <span class="rope-meta">${esc(s.note)}</span>
+      </div>`).join("");
 }
 
 // ---- 渲染与事件 ----
@@ -255,7 +444,7 @@ function isTerminal(status) {
 }
 function fmtTokens(r) {
   const t = (r.inputTokens ?? 0) + (r.outputTokens ?? 0);
-  return t > 0 ? `${(t / 1000).toFixed(1)}k` : "—";
+  return t > 0 ? `${(t / 1000).toFixed(1)}k tok` : "无 token";
 }
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));

@@ -16,6 +16,8 @@ Probe it: `node packages/daemon/src/cli.ts status --port 7777`
 
 Console: daemon 启动时打印 `console: http://…/?token=…`(共享 token 嵌 URL,局域网手机可达)。
 
+控制台的视觉语言是「航海夜航」:墨蓝夜底 + 羊皮纸 + 黄铜/信号灯。一条 Run 是一根缆绳(左端桩上的色块 = 状态),stage 链是串珠,待审卡点是一张亮着的待签文书。理由:capstan 是绞盘——引擎把流程往前绞紧,人只在缆绳绷到需要人时才介入。
+
 ## Daemon 配置(`~/.capstan/`)
 
 | 文件 | 作用 |
