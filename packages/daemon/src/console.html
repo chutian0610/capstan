@@ -202,7 +202,7 @@
     border: 1px dashed var(--rope); border-radius: 2px;
   }
   .model-row select, .model-row input { min-width: 0; }
-  .model-row input[data-model-id] { width: 220px; }
+  .model-row input[data-model-id] { width: 300px; min-width: 200px; }
   .model-row select[data-model-level] { min-width: 120px; }
 
   .muted { color: var(--haze); font-size: 12.5px; }
@@ -524,7 +524,7 @@ async function loadModelSettings(packName) {
       ? `<option value="${esc(current.provider)}" selected>${esc(current.provider)}(当前)</option>`
       : "") +
     providers.map((p) => {
-      const models = p.models.length ? ` · ${p.models.length} 个模型` : p.unavailable ? ` · ${p.unavailable}` : "";
+      const models = p.models.length ? `(${p.models.length})` : p.unavailable ? ` — ${p.unavailable}` : "";
       return `<option value="${esc(p.name)}" ${p.name === current?.provider ? "selected" : ""}>${esc(p.name)}${esc(models)}</option>`;
     }).join("");
   const level = current?.thinkingLevel ?? "";
