@@ -71,6 +71,20 @@ test("GET / serves the console SPA shell (no auth — static shell, no data)", a
   assert.match(res.raw, /EventSource\(`\/events/);
 });
 
+test("navigation lives in the left sidebar (desktop) with a mobile drawer fallback", async () => {
+  const daemon = await startConsoleDaemon();
+  const res = await httpJson(daemon, "GET", "/");
+  // The nav sits inside the sidebar aside, not in a top header.
+  assert.match(res.raw, /<aside class="side" id="side">[\s\S]*?<nav>[\s\S]*?data-view="pending"/);
+  // Mobile: burger opens the same sidebar as a drawer.
+  assert.match(res.raw, /id="burger"/);
+  assert.match(res.raw, /id="scrim"/);
+  assert.match(res.raw, /setDrawer/);
+  // Sidebar is a fixed column on wide screens, a drawer on narrow ones.
+  assert.match(res.raw, /\.shell \{ display: grid; grid-template-columns: 208px/);
+  assert.match(res.raw, /@media \(max-width: 860px\)[\s\S]*?\.shell \{ display: block; \}/);
+});
+
 test("API calls stay token-protected; shell leaks no data", async () => {
   const daemon = await startConsoleDaemon();
   const noAuth = await httpJson(daemon, "GET", "/packs");
