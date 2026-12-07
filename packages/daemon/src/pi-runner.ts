@@ -26,6 +26,8 @@ export interface SessionOptions {
   maxOutputTokens: number;
   /** Workspace root: anchors tool cwd and artifact extraction (T6). */
   workspaceRoot?: string;
+  /** Thinking effort for this session (off…max); the model clamps it. */
+  thinkingLevel?: string;
 }
 
 export interface SessionResult {
@@ -49,6 +51,12 @@ export interface SessionResult {
  */
 export interface PiRunner {
   runSession(options: SessionOptions): Promise<SessionResult>;
+  /**
+   * Abort the session in flight, if any. The engine calls this when a run is
+   * cancelled: a cooperative flag alone only takes effect at stage
+   * boundaries, and a session that never returns never reaches one.
+   */
+  abort?(): void;
 }
 
 export function parseJsonl(raw: string): SessionEvent[] {

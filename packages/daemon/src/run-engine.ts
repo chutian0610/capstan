@@ -110,6 +110,9 @@ export class RunEngine {
     if (store.cancelIfNotRunning(runId)) return "cancelled";
     if (run.status === "running") {
       this.cancelRequested.add(runId);
+      // A flag alone only lands at the next stage boundary — and a session that
+      // never returns never reaches one. Interrupt the session now.
+      this.opts.runner.abort?.();
       return "cancel-requested";
     }
     return "not-cancellable";
@@ -414,12 +417,13 @@ export class RunEngine {
       const previousRejection = store.listStageRuns(runId).find((s) => s.id === stageRun.id)?.lastGateReason;
       const sessionOptions: SessionOptions = {
         systemPrompt: stage.skill,
-        userMessage: renderUserMessage(inputs, this.approveNoteByRun.get(runId), previousRejection),
+        userMessage: renderUserMessage(inputs, this.approveNoteByRun.get(runId), previousRejection ?? undefined),
         allowedTools: stage.tools,
         maxOutputTokens: 4096, // Budget leash wiring lands in T8; per-session cap for now.
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(stage.provider ? { provider: stage.provider } : {}),
         ...(stage.model ? { model: stage.model } : {}),
+        ...(stage.thinkingLevel ? { thinkingLevel: stage.thinkingLevel } : {}),
       };
       const result = await this.opts.runner.runSession(sessionOptions);
       this.approveNoteByRun.delete(runId);

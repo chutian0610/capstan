@@ -41,7 +41,7 @@ export function loadNotifyConfig(stateRoot: string): NotifyConfig {
   }
 }
 
-const DEFAULT_EVENTS: Array<NotifyConfig["events"][number]> = ["parked", "failed", "rejected"];
+const DEFAULT_EVENTS: Array<NonNullable<NotifyConfig["events"]>[number]> = ["parked", "failed", "rejected"];
 const STATUS_TITLE: Record<string, string> = {
   parked: "⏸ 需要你",
   completed: "✓ 完成",
@@ -56,8 +56,8 @@ const STATUS_TITLE: Record<string, string> = {
  * attempts started (for tests: await the returned promise to observe them).
  */
 export function dispatchNotify(config: NotifyConfig, notification: RunNotification): Promise<number> {
-  const events = config.events ?? DEFAULT_EVENTS;
-  if (!events.includes(notification.status as "parked")) return Promise.resolve(0);
+  const events: string[] = config.events ?? DEFAULT_EVENTS;
+  if (!events.includes(notification.status)) return Promise.resolve(0);
   const targets = [...(config.ntfy ?? []), ...(config.webhook ?? [])];
   if (targets.length === 0) return Promise.resolve(0);
   const title = STATUS_TITLE[notification.status] ?? notification.status;

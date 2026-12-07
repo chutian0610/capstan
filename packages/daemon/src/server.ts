@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TokenAuth } from "./auth.ts";
@@ -7,6 +7,7 @@ import { debugRoutes } from "./debug-routes.ts";
 import { installPack } from "./install.ts";
 import type { PiRunner } from "./pi-runner.ts";
 import { applyModelOverrides, discoverPacks, type DiscoveredPack } from "./packs.ts";
+import { THINKING_LEVELS } from "./model-catalog.ts";
 import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
@@ -37,7 +38,9 @@ export interface DaemonOptions {
    * Per-machine provider/model overrides by pack name (pack-models.json).
    * The pack declares its default; this machine may run it elsewhere.
    */
-  packModelOverrides?: Record<string, { provider?: string; model?: string }>;
+  packModelOverrides?: Record<string, { provider?: string; model?: string; thinkingLevel?: string }>;
+  /** Optional provider/model listing for the console (built-in + gateways). */
+  modelCatalog?: () => Promise<{ providers: unknown[] }>;
   store: Store;
   runner: PiRunner;
 }
@@ -146,6 +149,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     ...systemRoutes(),
     ...packRoutes(options.store, discover, workspacesRoot, attachWatcher),
     ...flowRoutes(options.store, discover, engine),
+    ...modelRoutes(discover, packOverrides, options.stateRoot, options.modelCatalog),
   ];
 
   const server = createServer((req, res) => {
@@ -209,14 +213,18 @@ function loadEntryFlow(discover: () => DiscoveredPack[], packName: string): Flow
  * run on; a Stage that names its own wins. The pack says what it runs on —
  * same philosophy as the flow declaration (no per-Stage repetition).
  */
-function fillStageDefaults(flow: FlowDefinition, manifest: { provider?: string; model?: string }): FlowDefinition {
-  if (!manifest.provider && !manifest.model) return flow;
+function fillStageDefaults(
+  flow: FlowDefinition,
+  manifest: { provider?: string; model?: string; thinkingLevel?: string },
+): FlowDefinition {
+  if (!manifest.provider && !manifest.model && !manifest.thinkingLevel) return flow;
   return {
     ...flow,
     stages: flow.stages.map((stage) => ({
       ...stage,
       provider: stage.provider ?? manifest.provider,
       model: stage.model ?? manifest.model,
+      thinkingLevel: stage.thinkingLevel ?? manifest.thinkingLevel,
     })),
   };
 }
@@ -582,6 +590,103 @@ function systemRoutes(): Route[] {
       handler: async (_req, res) => sendJson(res, 200, { ok: true }),
     },
   ];
+}
+
+/**
+ * Model settings (console): what this machine can run, and what each pack
+ * runs on. The pack declares a default; this machine's choice lives in
+ * <stateRoot>/pack-models.json and applies immediately (the next Run reads
+ * it — a running Run keeps its snapshot).
+ */
+function modelRoutes(
+  discover: () => DiscoveredPack[],
+  overrides: Record<string, { provider?: string; model?: string; thinkingLevel?: string }>,
+  stateRoot: string | undefined,
+  catalog: (() => Promise<{ providers: unknown[] }>) | undefined,
+): Route[] {
+  return [
+    {
+      method: "GET",
+      pattern: "/models",
+      handler: async (_req, res) => {
+        const providers = catalog ? await catalog() : { providers: [] };
+        const packs: Record<string, unknown> = {};
+        for (const pack of discover()) {
+          const override = overrides[pack.manifest.name];
+          packs[pack.manifest.name] = {
+            provider: override?.provider ?? pack.manifest.provider ?? null,
+            model: override?.model ?? pack.manifest.model ?? null,
+            thinkingLevel: override?.thinkingLevel ?? pack.manifest.thinkingLevel ?? null,
+            declared: {
+              provider: pack.manifest.provider ?? null,
+              model: pack.manifest.model ?? null,
+              thinkingLevel: pack.manifest.thinkingLevel ?? null,
+            },
+          };
+        }
+        sendJson(res, 200, { ...providers, packs, thinkingLevels: THINKING_LEVELS });
+      },
+    },
+    {
+      // Save this machine's choice for a pack. Written to pack-models.json
+      // (the machine's business stays on the machine) and applied at once.
+      method: "POST",
+      pattern: "/packs/:name/model",
+      handler: async (req, res, params) => {
+        const body = (await readJsonBody(req)) as
+          | { provider?: string; model?: string; thinkingLevel?: string | null }
+          | undefined;
+        const provider = body?.provider?.trim();
+        const model = body?.model?.trim();
+        if (!provider || !model) {
+          sendJson(res, 400, { error: "provider and model are required" });
+          return;
+        }
+        const thinkingLevel = body?.thinkingLevel?.trim();
+        if (thinkingLevel && !THINKING_LEVELS.includes(thinkingLevel as (typeof THINKING_LEVELS)[number])) {
+          sendJson(res, 400, { error: `unknown thinking level: ${thinkingLevel}` });
+          return;
+        }
+        const packName = params.name!;
+        if (!discover().some((p) => p.manifest.name === packName)) {
+          sendJson(res, 404, { error: `pack not found: ${packName}` });
+          return;
+        }
+        overrides[packName] = {
+          provider,
+          model,
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+        };
+        if (stateRoot) {
+          try {
+            writePackModelOverrides(stateRoot, overrides);
+          } catch (error) {
+            sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+            return;
+          }
+        }
+        sendJson(res, 200, { saved: true, pack: packName, ...overrides[packName] });
+      },
+    },
+  ];
+}
+
+/** Persist the machine's per-pack model choices (merge, keep other packs). */
+function writePackModelOverrides(
+  stateRoot: string,
+  overrides: Record<string, { provider?: string; model?: string; thinkingLevel?: string }>,
+): void {
+  const path = join(stateRoot, "pack-models.json");
+  let existing: Record<string, unknown> = {};
+  if (existsSync(path)) {
+    try {
+      existing = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    } catch {
+      existing = {};
+    }
+  }
+  const merged = { ...existing, ...overrides };
+  writeFileSync(path, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
 }
 
 /** Routes reachable without the shared token. */

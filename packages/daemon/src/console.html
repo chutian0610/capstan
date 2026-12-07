@@ -195,6 +195,16 @@
   input::placeholder { color: #5c686e; }
   input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brass); outline-offset: -1px; }
 
+  /* 模型设置:一行,像仪表盘上的旋钮 */
+  .model-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin: 10px 0 2px; padding: 8px 10px;
+    border: 1px dashed var(--rope); border-radius: 2px;
+  }
+  .model-row select, .model-row input { min-width: 0; }
+  .model-row input[data-model-id] { width: 220px; }
+  .model-row select[data-model-level] { min-width: 120px; }
+
   .muted { color: var(--haze); font-size: 12.5px; }
   .mono { font-family: var(--mono); font-size: 12px; }
   .empty {
@@ -289,7 +299,7 @@ const $side = document.getElementById("side");
 const $burger = document.getElementById("burger");
 const $scrim = document.getElementById("scrim");
 let view = "pending";
-const cache = { packs: [], runs: [], pending: [], schedules: [] };
+const cache = { packs: [], runs: [], pending: [], schedules: [], catalog: null };
 
 // ---- 手机抽屉:侧栏在窄屏从左边滑出 ----
 const ICON_MENU = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>';
@@ -384,10 +394,13 @@ function connectSse() {
 
 async function refresh() {
   try {
-    const [packs, runs, pending] = await Promise.all([api("/packs"), api("/runs"), api("/pending")]);
+    const [packs, runs, pending, catalog] = await Promise.all([
+      api("/packs"), api("/runs"), api("/pending"), api("/models"),
+    ]);
     cache.packs = packs.packs;
     cache.runs = runs.runs;
     cache.pending = pending.pending;
+    cache.catalog = catalog;
     renderScheduleFromFlows();
     render();
   } catch (e) {
@@ -475,7 +488,7 @@ async function showRunDetail(runId) {
   }
 }
 
-// ---- 视图:包(安装 + entry flow 表单发起) ----
+// ---- 视图:包(安装 + 模型设置 + entry flow 表单发起) ----
 function renderPacks() {
   const head = `<div class="heading">包<span class="count">${cache.packs.length} 个</span></div>
     <p class="sub">包声明工作流，引擎照声明执行。装一个包，就会在状态目录里实例化一个 workspace。</p>`;
@@ -487,8 +500,51 @@ function renderPacks() {
         <span class="muted">${p.installed ? `workspace #${p.workspace.id}` : ""}</span>
         ${p.installed ? "" : `<button class="act primary" data-install="${esc(p.name)}">安装</button>`}
       </div>
+      <div id="model-${esc(p.name)}"></div>
       ${p.installed ? `<div id="flows-${esc(p.name)}"></div>` : ""}
     </div>`).join("");
+}
+
+/**
+ * Model settings for one pack: which provider/model this machine runs it on,
+ * and how hard the model should think. The pack declares a default; what the
+ * console saves is this machine's choice.
+ */
+async function loadModelSettings(packName) {
+  const box = document.getElementById(`model-${packName}`);
+  if (!box) return;
+  const catalog = cache.catalog;
+  const current = catalog?.packs?.[packName];
+  const providers = catalog?.providers ?? [];
+  // The current provider may not be in the list (a gateway that is down, or a
+  // name that no longer exists) — keep it selectable so saving doesn't lose it.
+  const known = providers.some((p) => p.name === current?.provider);
+  const options =
+    (current?.provider && !known
+      ? `<option value="${esc(current.provider)}" selected>${esc(current.provider)}(当前)</option>`
+      : "") +
+    providers.map((p) => {
+      const models = p.models.length ? ` · ${p.models.length} 个模型` : p.unavailable ? ` · ${p.unavailable}` : "";
+      return `<option value="${esc(p.name)}" ${p.name === current?.provider ? "selected" : ""}>${esc(p.name)}${esc(models)}</option>`;
+    }).join("");
+  const level = current?.thinkingLevel ?? "";
+  box.innerHTML = `
+    <div class="model-row">
+      <span class="muted">模型</span>
+      <select data-model-provider="${esc(packName)}">${options}</select>
+      <input list="models-${esc(packName)}" data-model-id="${esc(packName)}"
+             value="${esc(current?.model ?? "")}" placeholder="模型 id">
+      <datalist id="models-${esc(packName)}">
+        ${providers.map((p) => p.models.map((m) => `<option value="${esc(m)}">`).join("")).join("")}
+      </datalist>
+      <select data-model-level="${esc(packName)}">
+        <option value="">默认思考强度</option>
+        ${(catalog?.thinkingLevels ?? []).map((l) => `<option value="${l}" ${l === level ? "selected" : ""}>${l}</option>`).join("")}
+      </select>
+      <button class="act" data-save-model="${esc(packName)}">保存</button>
+      ${current?.declared?.provider && current.declared.provider !== current.provider
+        ? `<span class="muted">包的默认:${esc(current.declared.provider)}/${esc(current.declared.model ?? "")}</span>` : ""}
+    </div>`;
 }
 
 async function loadFlows(packName) {
@@ -560,7 +616,11 @@ function render() {
   });
   if (view === "pending") $main.innerHTML = renderPending();
   else if (view === "runs") $main.innerHTML = renderRuns();
-  else if (view === "packs") { $main.innerHTML = renderPacks(); cache.packs.filter((p) => p.installed).forEach((p) => loadFlows(p.name)); }
+  else if (view === "packs") {
+    $main.innerHTML = renderPacks();
+    cache.packs.forEach((p) => loadModelSettings(p.name));
+    cache.packs.filter((p) => p.installed).forEach((p) => loadFlows(p.name));
+  }
   else if (view === "schedule") $main.innerHTML = renderSchedule();
 }
 
@@ -598,6 +658,19 @@ $main.addEventListener("click", async (e) => {
     } else if (btn.dataset.install) {
       await api(`/packs/${btn.dataset.install}/install`, { method: "POST", body: "{}" });
       refresh();
+    } else if (btn.dataset.saveModel) {
+      const pack = btn.dataset.saveModel;
+      const provider = document.querySelector(`[data-model-provider="${pack}"]`)?.value;
+      const model = document.querySelector(`[data-model-id="${pack}"]`)?.value?.trim();
+      const thinkingLevel = document.querySelector(`[data-model-level="${pack}"]`)?.value || null;
+      if (!provider || !model) { alert("选一个 provider,再填模型 id"); return; }
+      await api(`/packs/${pack}/model`, {
+        method: "POST",
+        body: JSON.stringify({ provider, model, thinkingLevel }),
+      });
+      await refresh();
+      view = "packs";
+      render();
     } else if (btn.dataset.assets) {
       const { assets } = await api(`/workspaces/${btn.dataset.assets}/assets`);
       document.getElementById("assets-box").innerHTML = assets.length

@@ -19,6 +19,8 @@ export interface PackManifest {
   provider?: string;
   /** Default model id for this pack's Stages. */
   model?: string;
+  /** Default thinking effort for this pack's Stages (off…max). */
+  thinkingLevel?: string;
 }
 
 export interface DiscoveredPack {
@@ -52,7 +54,7 @@ export function discoverPacks(packsRoot: string): DiscoveredPack[] {
  */
 export function applyModelOverrides(
   packs: DiscoveredPack[],
-  overrides: Record<string, { provider?: string; model?: string }>,
+  overrides: Record<string, { provider?: string; model?: string; thinkingLevel?: string }>,
 ): DiscoveredPack[] {
   const entries = Object.entries(overrides);
   if (entries.length === 0) return packs;
@@ -65,6 +67,7 @@ export function applyModelOverrides(
         ...pack.manifest,
         provider: override.provider ?? pack.manifest.provider,
         model: override.model ?? pack.manifest.model,
+        thinkingLevel: override.thinkingLevel ?? pack.manifest.thinkingLevel,
       },
     };
   });
@@ -99,7 +102,7 @@ export function parsePackYml(raw: string): PackManifest | undefined {
       continue;
     }
   }
-  const { name, title, version, entryFlow, watchDir, provider, model } = fields;
+  const { name, title, version, entryFlow, watchDir, provider, model, thinkingLevel } = fields;
   if (!name || !title || !version) return undefined;
   return {
     name: stripQuotes(name),
@@ -110,6 +113,7 @@ export function parsePackYml(raw: string): PackManifest | undefined {
     ...(watchDir ? { watchDir: stripQuotes(watchDir) } : {}),
     ...(provider ? { provider: stripQuotes(provider) } : {}),
     ...(model ? { model: stripQuotes(model) } : {}),
+    ...(thinkingLevel ? { thinkingLevel: stripQuotes(thinkingLevel) } : {}),
   };
 }
 

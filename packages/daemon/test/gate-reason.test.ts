@@ -7,7 +7,7 @@ import { request } from "node:http";
 import { FakePiRunner } from "../src/fake-pi-runner.ts";
 import { serve } from "../src/serve.ts";
 import type { StartedDaemon } from "../src/server.ts";
-import type { SessionOptions } from "../src/pi-runner.ts";
+import type { PiRunner, SessionOptions } from "../src/pi-runner.ts";
 
 const daemons: StartedDaemon[] = [];
 const tempRoots: string[] = [];
@@ -23,7 +23,7 @@ function freshTempRoot(): string {
 }
 
 /** A runner that records every prompt it was given. */
-class RecordingRunner implements import("../src/pi-runner.ts").PiRunner {
+class RecordingRunner implements PiRunner {
   readonly prompts: SessionOptions[] = [];
   constructor(private readonly inner: FakePiRunner) {}
   async runSession(options: SessionOptions) {
@@ -124,4 +124,51 @@ test("a retry tells the model why the gate rejected the last attempt", async () 
   assert.match(recorder.prompts[1]!.userMessage, /rejected by the gate/);
   assert.match(recorder.prompts[1]!.userMessage, /no artifacts produced/);
   assert.match(recorder.prompts[2]!.userMessage, /rejected by the gate/);
+});
+
+test("cancelling a running run interrupts the session in flight", async () => {
+  // A cooperative flag alone only lands at the next stage boundary — and a
+  // session that never returns never reaches one. The engine therefore asks
+  // the runner to abort the session when a run is cancelled.
+  const aborts: number[] = [];
+  class AbortableRunner implements PiRunner {
+    aborted = 0;
+    async runSession(_options: SessionOptions) {
+      // Never settles on its own: only an abort ends it.
+      await new Promise<void>((resolve) => {
+        this.resolve = resolve;
+      });
+      return { events: [], finalText: "", inputTokens: 0, outputTokens: 0, artifacts: [] };
+    }
+    private resolve?: () => void;
+    abort() {
+      this.aborted++;
+      aborts.push(this.aborted);
+      this.resolve?.();
+    }
+  }
+  const runner = new AbortableRunner();
+  const daemon = await serve({ stateRoot: freshTempRoot(), runner });
+  daemons.push(daemon);
+
+  // Install a pack with one stage so a run starts.
+  const packsRoot = freshTempRoot();
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const packDir = join(packsRoot, "slow");
+  mkdirSync(join(packDir, "workflows"), { recursive: true });
+  writeFileSync(join(packDir, "pack.yml"), "name: slow\ntitle: Slow\nversion: 0.1.0\nassetDirs:\n  - wiki\n");
+  writeFileSync(
+    join(packDir, "workflows", "one.flow.yml"),
+    ["name: one", "title: One", "triggers:", "  manual:", "    inputs:", "stages:", "  - name: hang", "    skill: hang", "    tools: []"].join("\n"),
+  );
+  const daemon2 = await serve({ stateRoot: freshTempRoot(), packsRoot, runner });
+  daemons.push(daemon2);
+  await httpJson(daemon2, "POST", "/packs/slow/install");
+  const packs = await httpJson(daemon2, "GET", "/packs");
+  const ws = packs.json.packs.find((p: { name: string }) => p.name === "slow").workspace;
+  const started = await httpJson(daemon2, "POST", "/packs/slow/flows/one/runs", { workspaceId: ws.id, inputs: {} });
+  await new Promise((r) => setTimeout(r, 300)); // let the session start
+  const cancelled = await httpJson(daemon2, "POST", `/runs/${started.json.runId}/cancel`);
+  assert.equal(cancelled.status, 202);
+  assert.ok(runner.aborted >= 1, "the session in flight was interrupted");
 });

@@ -11,7 +11,7 @@ import {
 import { AuthStorage } from "@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 import { fauxAssistantMessage, registerFauxProvider, type FauxProviderRegistration } from "@earendil-works/pi-ai/compat";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import * as typebox from "typebox";
 import { fetchWeb } from "./web-fetch.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -36,7 +36,7 @@ export interface RealPiRunnerOptions {
    */
   customGateways?: Record<string, string>;
   /**
-   * Wall-clock limit for one session (default 10 min). A provider that stops
+   * Wall-clock limit for one session (default 5 min). A provider that stops
    * answering must not leave the Stage running forever: a hung session is
    * worse than a failed one, because nothing can cancel it — the engine only
    * checks cancellation at stage boundaries, and a hung session never reaches
@@ -46,7 +46,15 @@ export interface RealPiRunnerOptions {
 }
 
 /** Wall-clock ceiling for one model session. */
-const DEFAULT_SESSION_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_SESSION_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Thinking effort levels pi understands (the model clamps to its own). */
+const THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Accept only levels pi knows; an unknown value is simply not set. */
+function normalizeThinkingLevel(value: string | undefined): ModelThinkingLevel | undefined {
+  return value && (THINKING_LEVELS as string[]).includes(value) ? (value as ModelThinkingLevel) : undefined;
+}
 
 interface ActiveSession {
   session: AgentSession;
@@ -64,6 +72,8 @@ export class RealPiRunner implements PiRunner {
   private faux?: FauxProviderRegistration;
   private fauxIndex = 0;
   private readonly options: RealPiRunnerOptions;
+  /** The session in flight — abortable when the engine cancels the run. */
+  private active?: { abort(): Promise<void> };
 
   constructor(options: RealPiRunnerOptions = {}) {
     this.options = options;
@@ -77,8 +87,10 @@ export class RealPiRunner implements PiRunner {
     workspaceRoot?: string;
     provider?: string;
     model?: string;
+    thinkingLevel?: string;
   }): Promise<SessionResult> {
     const { session, cleanup } = await this.createSession(options);
+    this.active = session;
     try {
       const events: SessionEvent[] = [];
       const artifacts: Array<{ path: string; content: string }> = [];
@@ -113,8 +125,14 @@ export class RealPiRunner implements PiRunner {
       const usage = extractUsage(events);
       return { events, finalText, inputTokens: usage.input, outputTokens: usage.output, artifacts };
     } finally {
+      this.active = undefined;
       await cleanup();
     }
+  }
+
+  /** Abort the session in flight (engine's cancel path). */
+  abort(): void {
+    void this.active?.abort().catch(() => {});
   }
 
   private async createSession(options: {
@@ -123,6 +141,7 @@ export class RealPiRunner implements PiRunner {
     workspaceRoot?: string;
     provider?: string;
     model?: string;
+    thinkingLevel?: string;
   }): Promise<ActiveSession> {
     // Scratch agentDir: pi requires one even with in-memory sessions; nothing
     // of ours persists there (state lives in capstan's SQLite).
@@ -141,8 +160,11 @@ export class RealPiRunner implements PiRunner {
     const key = options.provider && options.model
       ? (this.options.providerKeys?.for(options.provider) ?? null)
       : null;
+    // The built-in catalog is keyed by literal provider/model unions; a
+    // runtime lookup needs a widened signature.
+    const lookupBuiltin = getBuiltinModel as unknown as (provider: string, model: string) => Model<string> | undefined;
     const builtinModel = options.provider && options.model
-      ? (getBuiltinModel(options.provider as Parameters<typeof getBuiltinModel>[0], options.model) ?? null)
+      ? (lookupBuiltin(options.provider, options.model) ?? null)
       : null;
     const modelsJson = !builtinModel && options.provider && options.model && key
       ? customGatewayModelsJson(
@@ -258,6 +280,10 @@ export class RealPiRunner implements PiRunner {
       sessionManager: SessionManager.inMemory(agentDir),
       settingsManager: SettingsManager.inMemory(),
       resourceLoader,
+      // Thinking effort (off…max); pi clamps it to the model's capability.
+      ...(normalizeThinkingLevel(options.thinkingLevel)
+        ? { thinkingLevel: normalizeThinkingLevel(options.thinkingLevel)! }
+        : {}),
     });
     return {
       session,

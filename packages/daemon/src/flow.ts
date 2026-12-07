@@ -17,13 +17,18 @@ export interface FlowStage {
   name: string;
   /** Skill name resolved from the pack; becomes the session system prompt. */
   skill: string;
-  /** Physical tool whitelist (user story 5); empty = no tools. */
+  /** Physical tool whitelist (user story 5); empty = no tools */
   tools: string[];
-  /** Placeholder until gates land in T4; absent = no gate. */
+  /** Placeholder gates land in T4; absent = no gate. */
   gate?: unknown;
   /** Per-Stage model/provider (user story 51); consumed by the real runner. */
   provider?: string;
   model?: string;
+  /**
+   * Thinking effort for this Stage (off…max). The model clamps it to what
+   * it supports; a stage that doesn't say inherits the pack's.
+   */
+  thinkingLevel?: string;
 }
 
 export interface FlowDefinition {
@@ -74,6 +79,8 @@ export function parseFlow(raw: string): FlowDefinition {
       if (provider && provider.kind === "scalar") stage.provider = provider.value;
       const model = item.value.nodes.model;
       if (model && model.kind === "scalar") stage.model = model.value;
+      const thinkingLevel = item.value.nodes.thinkingLevel;
+      if (thinkingLevel && thinkingLevel.kind === "scalar") stage.thinkingLevel = thinkingLevel.value ?? undefined;
       const gate = item.value.nodes.gate;
       if (gate) stage.gate = nodeToPlain(gate);
       stages.push(stage);

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakePiRunner } from "./fake-pi-runner.ts";
+import { builtinModelProviders, gatewayModelProviders } from "./model-catalog.ts";
 import { loadNotifyConfig, dispatchNotify } from "./notifier.ts";
 import { RealPiRunner } from "./pi-runner-real.ts";
 import { loadProviderKeys } from "./provider-keys.ts";
@@ -100,15 +101,29 @@ export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> 
         customGateways: loadCustomGateways(dir.root),
         fauxResponses: ["(capstan: no provider key on file; faux fallback)"],
       }));
+  // The console's model list: pi's built-in catalog plus this machine's
+  // custom gateways (each gateway lists its own models).
+  const providerKeys = loadProviderKeys(dir.root);
+  const gateways = loadCustomGateways(dir.root);
+  const modelCatalog = async () => ({
+    providers: [
+      ...builtinModelProviders(),
+      ...(await gatewayModelProviders(gateways, (name) => providerKeys.for(name))),
+    ],
+  });
+
   const started = await startDaemon({
     host: "0.0.0.0",
     port: options.port,
     token,
-    stateRoot: options.stateRoot,
+    // The resolved state dir (not the raw option): the daemon writes the
+    // machine's model choices under it.
+    stateRoot: dir.root,
     packsRoot: options.packsRoot,
     watchDebounceMs: options.watchDebounceMs,
     budget: options.budget,
     packModelOverrides: loadPackModelOverrides(dir.root),
+    modelCatalog,
     store,
     runner,
   });
