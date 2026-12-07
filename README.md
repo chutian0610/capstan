@@ -43,5 +43,7 @@ Probe it: `node packages/daemon/src/cli.ts status --port 7777`
 
 **模型选择的分层**:包在 `pack.yml` 里声明 `provider` / `model`(Stage 可覆盖),本机在 `pack-models.json` 里覆盖包的声明,密钥在 `providers.json` 里。三层各管一件事,机器的差异不写进产品包。
 
+**三层门各管一件事**:机器门(artifacts)查客观事实——文件在不在;问门(ask)要人判断;命令门(command)执行代码才知道结果。三道门都不采信模型的自述,所以工作流的正确性不依赖模型的可靠性。批内每文件的门只审**属于自己那个输入文件**的条目(归属由条目 frontmatter 里的 `source` 决定)。
+
 See `GLOSSARY.md` for domain language, `docs/adr/` for decisions, and
 `docs/superpowers/specs/2026-12-05-workbench-design.md` for the reviewed design.
