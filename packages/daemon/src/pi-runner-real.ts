@@ -35,7 +35,18 @@ export interface RealPiRunnerOptions {
    * as "$ENV" into the scratch models.json, never written in plaintext).
    */
   customGateways?: Record<string, string>;
+  /**
+   * Wall-clock limit for one session (default 10 min). A provider that stops
+   * answering must not leave the Stage running forever: a hung session is
+   * worse than a failed one, because nothing can cancel it — the engine only
+   * checks cancellation at stage boundaries, and a hung session never reaches
+   * one.
+   */
+  sessionTimeoutMs?: number;
 }
+
+/** Wall-clock ceiling for one model session. */
+const DEFAULT_SESSION_TIMEOUT_MS = 10 * 60 * 1000;
 
 interface ActiveSession {
   session: AgentSession;
@@ -95,7 +106,7 @@ export class RealPiRunner implements PiRunner {
         const extracted = extractArtifact(event, options.workspaceRoot, pendingWrites);
         if (extracted) artifacts.push(extracted);
       });
-      await session.prompt(options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage);
+      await promptWithTimeout(session, options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage, this.options.sessionTimeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS);
       if (failure) throw new Error(`pi session failed: ${failure}`);
       if (!sawAssistant) throw new Error("pi session produced no assistant message");
       const finalText = session.getLastAssistantText?.() ?? extractFinalText(events);
@@ -256,6 +267,32 @@ export class RealPiRunner implements PiRunner {
         await rmSync(agentDir, { recursive: true, force: true });
       },
     };
+  }
+}
+
+/**
+ * Run one prompt with a wall-clock limit. On timeout the session is aborted
+ * and the timeout is thrown as a failure: the engine then records the stage
+ * as failed (visible) instead of leaving it running forever (invisible).
+ */
+async function promptWithTimeout(
+  session: { prompt(text: string): Promise<void>; abort(): Promise<void> },
+  text: string,
+  timeoutMs: number,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      session.prompt(text),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          void session.abort().catch(() => {});
+          reject(new Error(`pi session exceeded ${Math.round(timeoutMs / 1000)}s and was aborted`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

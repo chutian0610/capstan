@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { serve } from "../src/serve.ts";
 import { RealPiRunner } from "../src/pi-runner-real.ts";
 import type { StartedDaemon } from "../src/server.ts";
@@ -86,4 +86,38 @@ test("manual run through the REAL vendored-pi runner (faux model)", async () => 
   assert.equal(run.stages[0].status, "completed");
   // Faux model produced real usage accounting through the session event stream.
   assert.ok(run.outputTokens > 0, `expected output tokens, got ${run.outputTokens}`);
+});
+
+test("a session that never answers is aborted by the wall-clock limit, not left running", async () => {
+  // A provider that accepts the connection but never answers must not leave
+  // the Stage running forever: cancellation only takes effect at stage
+  // boundaries, and a hung session never reaches one.
+  const blackhole = createServer(() => {
+    /* accept the request, never answer */
+  });
+  await new Promise<void>((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
+  const port = (blackhole.address() as { port: number }).port;
+  try {
+    const runner = new RealPiRunner({
+      providerKeys: { keys: new Map([["magpie", "key"]]), for: () => "key" },
+      customGateways: { magpie: `http://127.0.0.1:${port}/v1` },
+      sessionTimeoutMs: 2000,
+    });
+    const started = Date.now();
+    await assert.rejects(
+      () =>
+        runner.runSession({
+          systemPrompt: "you will never answer",
+          userMessage: "hello",
+          allowedTools: [],
+          maxOutputTokens: 16,
+          provider: "magpie",
+          model: "never",
+        }),
+      /exceeded/,
+    );
+    assert.ok(Date.now() - started < 30_000, "the timeout fires promptly");
+  } finally {
+    await new Promise<void>((resolve) => blackhole.close(() => resolve()));
+  }
 });
