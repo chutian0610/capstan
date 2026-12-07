@@ -50,16 +50,18 @@ function stageJsonl(rel: string, stage: "distill" | "review" | "commit"): string
 async function startBatchDaemon() {
   const stateRoot = freshTempRoot();
   const repoRoot = join(new URL("../../..", import.meta.url).pathname);
-  // Scenarios: 3 files × 3 stages = 9 sessions, in batch order a,b,c.
+  // Scenarios: 3 files × 3 stages = 9 sessions, in the engine's call order:
+  // each file walks its chain (distill → review → park), and the commit
+  // stages run only after the batch's answers are in.
   const runner = new FakePiRunner([
     { jsonl: stageJsonl("inbox/a.md", "distill") },
     { jsonl: stageJsonl("inbox/a.md", "review") },
-    { jsonl: stageJsonl("inbox/a.md", "commit") },
     { jsonl: stageJsonl("inbox/b.md", "distill") },
     { jsonl: stageJsonl("inbox/b.md", "review") },
-    { jsonl: stageJsonl("inbox/b.md", "commit") },
     { jsonl: stageJsonl("inbox/c.md", "distill") },
     { jsonl: stageJsonl("inbox/c.md", "review") },
+    { jsonl: stageJsonl("inbox/a.md", "commit") },
+    { jsonl: stageJsonl("inbox/b.md", "commit") },
     { jsonl: stageJsonl("inbox/c.md", "commit") },
   ]);
   const daemon = await serve({
@@ -161,3 +163,27 @@ test("all-rejected batch → rejected terminal", async () => {
   assert.equal(run.json.status, "rejected", "all files rejected → run rejected");
 });
 
+
+test("batch commit gates judge each file's OWN entry — not another file's", async () => {
+  // The bug this locks down: with a workspace holding several files, one
+  // file's commit gate used to receive every uncommitted file as candidate,
+  // so it judged another file's entry (and the source document itself).
+  const { daemon, workspaceId } = await startBatchDaemon();
+  const packs = await httpJson(daemon, "GET", "/packs");
+  const wsRoot = packs.json.packs.find((p: { name: string }) => p.name === "learning").workspace.root;
+  // Another file's entry, already on disk and unrelated to this batch.
+  mkdirSync(join(wsRoot, "wiki"), { recursive: true });
+  writeFileSync(
+    join(wsRoot, "wiki", "other.md"),
+    "---\ntitle: other\nsource: inbox/other.md\nsource_hash: deadbeef\n---\n\n别人的条目",
+  );
+
+  await waitFor(async () => (await httpJson(daemon, "GET", "/runs")).json.runs.length >= 1);
+  await waitFor(async () => {
+    const run = await httpJson(daemon, "GET", "/runs/1");
+    return run.json.status === "parked";
+  });
+  const detail = await httpJson(daemon, "GET", "/runs/1");
+  // The parked reason must not mention a file this batch never touched.
+  assert.doesNotMatch(detail.json.parkedReason ?? "", /other\.md/);
+});

@@ -313,8 +313,11 @@ export class RunEngine {
     try {
       mkdirSync(join(root, "processed"), { recursive: true });
       renameSync(source, target);
-    } catch {
-      /* already moved or gone */
+    } catch (error) {
+      // The entry is already committed — archiving is housekeeping, not a
+      // gate. But a silent failure hides a real problem, so say so.
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!/ENOENT/.test(reason)) console.error(`capstan: could not archive ${rel}: ${reason}`);
     }
   }
 
@@ -396,6 +399,11 @@ export class RunEngine {
     // Batch runs carry per-file rows sharing a stage_index — match on name too.
     const existing = store.listStageRuns(runId).find((s) => s.stageIndex === index && s.name === stage.name);
     const stageRun = existing ?? store.createStageRun(runId, index, stage.name);
+    // In a batch, each file's chain audits only its own entries: an entry
+    // belongs to the input file named in its provenance. Without this, one
+    // file's commit gate would judge another file's entry — and the source
+    // document itself (no frontmatter) would fail the provenance check.
+    const fileScope = typeof inputs.file === "string" ? inputs.file : undefined;
     let attempts = stageRun.attempts;
     for (;;) {
       attempts++;
@@ -446,7 +454,7 @@ export class RunEngine {
       // real model edits files in place instead of re-emitting content).
       const candidates: ArtifactCandidate[] = result.artifacts.length > 0
         ? (result.artifacts as ArtifactCandidate[])
-        : backfillFromDisk(workspaceRoot, stage.gate);
+        : backfillFromDisk(workspaceRoot, stage.gate, fileScope);
       const verdict = stage.gate
         ? artifactsGate(candidates, parseArtifactsGate(stage.gate))
         : ({ decision: "pass" } as GateVerdict);
@@ -471,7 +479,7 @@ export class RunEngine {
           // commit (archive external knowledge) demands provenance; publish
           // (land your own writing) does not — provenance is intrinsic.
           const requireProvenance = name.endsWith("/commit");
-          const commitOutcome = this.runCommitGate(runId, workspaceRoot, candidates, { requireProvenance });
+          const commitOutcome = this.runCommitGate(runId, workspaceRoot, candidates, { requireProvenance, fileScope });
           if (commitOutcome !== "pass") {
             // External-edit conflicts park immediately: retrying can't help —
             // the user must decide (user story 37-38).
@@ -546,11 +554,20 @@ export class RunEngine {
     runId: number,
     workspaceRoot: string,
     artifacts: Array<{ path: string; content: string }>,
-    options: { requireProvenance: boolean },
+    options: { requireProvenance: boolean; fileScope?: string },
   ): "pass" | { reason: string; conflict: boolean } {
     const store = this.opts.store;
     const run = store.getRun(runId)!;
-    for (const artifact of artifacts) {
+    // Batch scope: only entries whose provenance names THIS input file. The
+    // workspace may hold other files' entries and the source documents
+    // themselves; neither belongs to this file's commit gate.
+    const scoped = options.fileScope
+      ? artifacts.filter((artifact) => entryBelongsToFile(artifact, options.fileScope!, { requireProvenance: options.requireProvenance }))
+      : artifacts;
+    if (options.fileScope && scoped.length === 0) {
+      return { reason: `no entry for ${options.fileScope} in the produced files`, conflict: false };
+    }
+    for (const artifact of scoped) {
       // The entry's frontmatter carries its own provenance; the gate hashes
       // the declared source path/URL and compares against the recorded hash.
       const declared = parseFrontmatterProvenance(artifact.content);
@@ -619,6 +636,26 @@ function parseFrontmatterProvenance(content: string): { source: string; sourceHa
   return { source, sourceHash };
 }
 
+/**
+ * Does this entry belong to the given input file? The entry's provenance
+ * names its source; the source's file name is what ties an entry to a file
+ * in a batch. An entry without provenance (one's own writing) is matched by
+ * file name instead — unless the caller demands provenance, in which case an
+ * unprovenanced entry belongs to nobody (the source document itself must
+ * never be judged as an entry).
+ */
+function entryBelongsToFile(
+  artifact: { path: string; content: string },
+  file: string,
+  options: { requireProvenance?: boolean } = {},
+): boolean {
+  const wanted = file.replace(/^.*\//, "");
+  const declared = parseFrontmatterProvenance(artifact.content);
+  if (declared) return declared.source.replace(/^.*\//, "") === wanted;
+  if (options.requireProvenance) return false;
+  return artifact.path.replace(/^.*\//, "") === wanted;
+}
+
 function parseArtifactsGate(gate: unknown): Parameters<typeof artifactsGate>[1] {
   const g = gate as { artifacts?: { expectedDirs?: string[]; requireNonEmpty?: boolean; schema?: unknown } };
   const config: Parameters<typeof artifactsGate>[1] = {};
@@ -638,8 +675,16 @@ function parseArtifactsGate(gate: unknown): Parameters<typeof artifactsGate>[1] 
  *    everything since the last commit is exactly what this run (or the human
  *    in between) produced, and the commit gate itself re-commits the tree.
  */
-function backfillFromDisk(workspaceRoot: string | undefined, gate: unknown): ArtifactCandidate[] {
+function backfillFromDisk(
+  workspaceRoot: string | undefined,
+  gate: unknown,
+  fileScope?: string,
+): ArtifactCandidate[] {
   if (!workspaceRoot) return [];
+  // In a batch, only the entries belonging to THIS input file count — the
+  // workspace also holds other files' entries and the source documents.
+  const scope = (candidates: ArtifactCandidate[]): ArtifactCandidate[] =>
+    fileScope ? candidates.filter((c) => entryBelongsToFile(c, fileScope)) : candidates;
   const expectedDirs = (gate as { artifacts?: { expectedDirs?: string[] } })?.artifacts?.expectedDirs;
   if (expectedDirs && expectedDirs.length > 0) {
     const candidates: ArtifactCandidate[] = [];
@@ -650,16 +695,18 @@ function backfillFromDisk(workspaceRoot: string | undefined, gate: unknown): Art
         if (!entry.isFile()) continue;
         const path = `${dir}/${entry.name}`;
         candidates.push({ path, content: readFileSync(join(abs, entry.name), "utf8") });
-        if (candidates.length >= 200) return candidates;
+        if (candidates.length >= 200) return scope(candidates);
       }
     }
-    return candidates;
+    return scope(candidates);
   }
   // No expectedDirs (commit/publish shape): git uncommitted changes.
-  return gitUncommittedFiles(workspaceRoot)
-    .slice(0, 200)
-    .map((path) => ({ path, content: readFileSync(join(workspaceRoot, path), "utf8") }))
-    .filter((c) => existsSync(join(workspaceRoot, c.path)));
+  return scope(
+    gitUncommittedFiles(workspaceRoot)
+      .slice(0, 200)
+      .map((path) => ({ path, content: readFileSync(join(workspaceRoot, path), "utf8") }))
+      .filter((c) => existsSync(join(workspaceRoot, c.path))),
+  );
 }
 
 /** Paths of uncommitted changes (untracked + modified), workspace-relative. */

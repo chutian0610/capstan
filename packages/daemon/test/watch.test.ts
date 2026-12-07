@@ -142,11 +142,14 @@ function plainOkJsonl(): string {
 test("watch: files within the debounce window aggregate into ONE run", async () => {
   // Consumption map: a: distill, review(park→approve), commit; then b: same.
   const runner = new FakePiRunner([
+    // Scenario order follows the engine's call order, not a per-file group:
+    // each file walks its chain (distill → review → park), and the commit
+    // stages only run after the batch's answers are in.
     { jsonl: distillJsonl("inbox/a.md") },
     { jsonl: reviewJsonl("inbox/a.md") }, // a review → ask park
-    { jsonl: commitJsonl("inbox/a.md") }, // a commit
     { jsonl: distillJsonl("inbox/b.md") },
     { jsonl: reviewJsonl("inbox/b.md") }, // b review → ask park
+    { jsonl: commitJsonl("inbox/a.md") }, // a commit (after the answers)
     { jsonl: commitJsonl("inbox/b.md") }, // b commit
   ]);
   const { daemon } = await startWatchDaemon(runner, []);
