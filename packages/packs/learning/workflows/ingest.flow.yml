@@ -16,9 +16,15 @@ triggers:
       - .txt
 stages:
   - name: distill
-    skill: 学习包·提炼:逐文件把输入文档提炼为带出处 frontmatter(source/source_hash)的知识条目,写入 wiki/
+    skill: 学习包·提炼:逐文件读取输入文档(inbox/ 下的源文件),提炼为带出处 frontmatter(source/source_hash)的知识条目,写入 wiki/
     tools:
+      - read
       - write
+    # 机器门:没产出条目就不放行(模型说"我完成了"不算数,文件算数)。
+    gate:
+      artifacts:
+        expectedDirs:
+          - wiki
   - name: review
     skill: 出处审查:检查每个条目的出处真实性,对每条提出结构化问题与推荐
     tools: []

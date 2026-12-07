@@ -74,9 +74,21 @@ export class RealPiRunner implements PiRunner {
       // write-tool args live on tool_execution_start; success on _end. Pair
       // them by toolCallId so only successful writes become artifacts.
       const pendingWrites = new Map<string, { path: string; content: string }>();
+      // A failed model call must NOT read as success (the whole point of the
+      // engine: the model's "I finished" is a claim, not a fact). pi reports
+      // error/aborted as an assistant message with stopReason — we read it.
+      let failure: string | null = null;
+      let sawAssistant = false;
       session.subscribe((event: unknown) => {
         const mapped = mapSessionEvent(event);
         if (mapped) events.push(mapped);
+        const e = event as { type?: string; message?: { role?: string; stopReason?: string; errorMessage?: string } };
+        if (e.type === "message_end" && e.message?.role === "assistant") {
+          sawAssistant = true;
+          if (e.message.stopReason === "error" || e.message.stopReason === "aborted") {
+            failure = e.message.errorMessage ?? `session ${e.message.stopReason}`;
+          }
+        }
         // T6: extract artifacts from write-tool calls (the session's file
         // production). Only whitelisted sessions even have write registered.
         collectWriteArgs(event, pendingWrites);
@@ -84,6 +96,8 @@ export class RealPiRunner implements PiRunner {
         if (extracted) artifacts.push(extracted);
       });
       await session.prompt(options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage);
+      if (failure) throw new Error(`pi session failed: ${failure}`);
+      if (!sawAssistant) throw new Error("pi session produced no assistant message");
       const finalText = session.getLastAssistantText?.() ?? extractFinalText(events);
       const usage = extractUsage(events);
       return { events, finalText, inputTokens: usage.input, outputTokens: usage.output, artifacts };

@@ -50,6 +50,26 @@ function loadCustomGateways(stateRoot: string): Record<string, string> {
   return gateways;
 }
 
+/**
+ * Per-machine model overrides: `<stateRoot>/pack-models.json` maps a pack
+ * name to the provider/model this machine runs it on. The pack declares its
+ * default (public provider + model); a machine with different endpoints
+ * overrides without editing the pack. Same philosophy as providers.json:
+ * the machine's business stays on the machine.
+ */
+function loadPackModelOverrides(stateRoot: string): Record<string, { provider?: string; model?: string }> {
+  const path = join(stateRoot, "pack-models.json");
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, { provider?: string; model?: string }>;
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([, v]) => v && typeof v === "object"),
+    );
+  } catch {
+    return {};
+  }
+}
+
 /** `capstan serve` — start the daemon and print the token-embedded console URL. */
 export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> {
   const dir = stateDir(options.stateRoot);
@@ -88,6 +108,7 @@ export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> 
     packsRoot: options.packsRoot,
     watchDebounceMs: options.watchDebounceMs,
     budget: options.budget,
+    packModelOverrides: loadPackModelOverrides(dir.root),
     store,
     runner,
   });

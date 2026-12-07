@@ -400,9 +400,13 @@ export class RunEngine {
     for (;;) {
       attempts++;
       store.setStageRunStatus(stageRun.id, "running", { attempts, startedAt: stageRun.startedAt ?? new Date().toISOString() });
+      // A retry must know why the last attempt was rejected — otherwise the
+      // session redoes the same work blindly and burns tokens for nothing.
+      // The gate's verdict is the engine's authority; hand it to the model.
+      const previousRejection = store.listStageRuns(runId).find((s) => s.id === stageRun.id)?.lastGateReason;
       const sessionOptions: SessionOptions = {
         systemPrompt: stage.skill,
-        userMessage: renderUserMessage(inputs, this.approveNoteByRun.get(runId)),
+        userMessage: renderUserMessage(inputs, this.approveNoteByRun.get(runId), previousRejection),
         allowedTools: stage.tools,
         maxOutputTokens: 4096, // Budget leash wiring lands in T8; per-session cap for now.
         ...(workspaceRoot ? { workspaceRoot } : {}),
@@ -673,9 +677,17 @@ function gitUncommittedFiles(root: string): string[] {
   }
 }
 
-function renderUserMessage(inputs: Record<string, unknown>, approveNote?: string): string {
+function renderUserMessage(inputs: Record<string, unknown>, approveNote?: string, gateRejection?: string): string {
   const parts: string[] = [];
   if (approveNote) parts.push(`Reviewer note (approved): ${truncateForInjection(approveNote, 4000)}`);
+  if (gateRejection) {
+    // The engine's verdict is authoritative — hand it to the next attempt so
+    // the session can fix what the gate actually objected to.
+    parts.push(
+      `Previous attempt was rejected by the gate:\n${truncateForInjection(gateRejection, 4000)}\n` +
+        "Fix that specific problem, then produce the output again.",
+    );
+  }
   if (Object.keys(inputs).length > 0) {
     parts.push(`Inputs:\n${truncateForInjection(JSON.stringify(inputs, null, 2), 60_000)}`);
   }

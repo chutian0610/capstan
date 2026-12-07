@@ -6,7 +6,7 @@ import { TokenAuth } from "./auth.ts";
 import { debugRoutes } from "./debug-routes.ts";
 import { installPack } from "./install.ts";
 import type { PiRunner } from "./pi-runner.ts";
-import { discoverPacks } from "./packs.ts";
+import { applyModelOverrides, discoverPacks, type DiscoveredPack } from "./packs.ts";
 import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
@@ -33,6 +33,11 @@ export interface DaemonOptions {
   budget?: import("./budget.ts").BudgetConfig;
   /** Schedule poll interval override (tests); default 30s. */
   schedulePollMs?: number;
+  /**
+   * Per-machine provider/model overrides by pack name (pack-models.json).
+   * The pack declares its default; this machine may run it elsewhere.
+   */
+  packModelOverrides?: Record<string, { provider?: string; model?: string }>;
   store: Store;
   runner: PiRunner;
 }
@@ -57,6 +62,10 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   const auth = new TokenAuth(options.token);
 
   const packsRoot = options.packsRoot ?? defaultPacksRoot();
+  // Pack discovery with this machine's model overrides applied (the pack
+  // declares its default provider/model; pack-models.json overrides it).
+  const packOverrides = options.packModelOverrides ?? {};
+  const discover = () => applyModelOverrides(discoverPacks(packsRoot), packOverrides);
   const workspacesRoot = options.workspacesRoot ?? join(options.stateRoot ?? defaultStateRoot(), "workspaces");
   const engine = new RunEngine({
     store: options.store,
@@ -96,7 +105,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     const ws = options.store.getWorkspace(workspaceId);
     if (!ws) return;
     // Watch entry directory: pack.yml watchDir (default inbox).
-    const manifest = discoverPacks(packsRoot).find((p) => p.manifest.name === packName)?.manifest;
+    const manifest = discover().find((p) => p.manifest.name === packName)?.manifest;
     const watchDirName = manifest && "watchDir" in manifest ? String((manifest as { watchDir?: string }).watchDir ?? "inbox") : "inbox";
     const inbox = join(ws.root, watchDirName);
     if (!existsSync(inbox)) return;
@@ -105,7 +114,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
       debounceMs: options.watchDebounceMs ?? 30_000,
       onBatch: (files) => {
         // Watch aggregation: one Run for the whole window (user story 21).
-        const flow = loadEntryFlow(packsRoot, packName);
+        const flow = loadEntryFlow(discover, packName);
         if (!flow) return;
         engine.startRun({ workspaceId, flow, trigger: "watch", inputs: { files } });
       },
@@ -123,7 +132,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     const packName = packRow?.name ?? "learning";
     attachWatcher(ws.id, packName);
     // A workspace's entry flow with a declared schedule gets its trigger.
-    const entry = loadEntryFlow(packsRoot, packName);
+    const entry = loadEntryFlow(discover, packName);
     if (entry) {
       const cron = (entry.triggers as unknown as { schedule?: { cron?: string } }).schedule?.cron;
       if (cron) attachSchedule(ws.id, entry);
@@ -135,8 +144,8 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   const routes: Route[] = [
     ...debugRoutes(options.runner),
     ...systemRoutes(),
-    ...packRoutes(options.store, packsRoot, workspacesRoot, attachWatcher),
-    ...flowRoutes(options.store, packsRoot, engine),
+    ...packRoutes(options.store, discover, workspacesRoot, attachWatcher),
+    ...flowRoutes(options.store, discover, engine),
   ];
 
   const server = createServer((req, res) => {
@@ -178,8 +187,8 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
 }
 
 /** Load a pack's entry flow (pack.yml entryFlow; fallback: its only flow). */
-function loadEntryFlow(packsRoot: string, packName: string): FlowDefinition | null {
-  const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === packName);
+function loadEntryFlow(discover: () => DiscoveredPack[], packName: string): FlowDefinition | null {
+  const pack = discover().find((p) => p.manifest.name === packName);
   if (!pack) return null;
   const flowsDir = join(pack.dir, "workflows");
   if (!existsSync(flowsDir)) return null;
@@ -188,19 +197,38 @@ function loadEntryFlow(packsRoot: string, packName: string): FlowDefinition | nu
     : readdirSync(flowsDir).filter((f) => f.endsWith(".flow.yml"));
   for (const candidate of candidates) {
     const flowPath = join(flowsDir, candidate);
-    if (existsSync(flowPath)) return parseFlow(readFileSync(flowPath, "utf8"));
+    if (existsSync(flowPath)) {
+      return fillStageDefaults(parseFlow(readFileSync(flowPath, "utf8")), pack.manifest);
+    }
   }
   return null;
 }
 
-function packRoutes(store: Store, packsRoot: string, workspacesRoot: string, attachWatcher: (workspaceId: number, packName: string) => void): Route[] {
+/**
+ * Model inheritance (v2): the pack declares which provider/model its Stages
+ * run on; a Stage that names its own wins. The pack says what it runs on —
+ * same philosophy as the flow declaration (no per-Stage repetition).
+ */
+function fillStageDefaults(flow: FlowDefinition, manifest: { provider?: string; model?: string }): FlowDefinition {
+  if (!manifest.provider && !manifest.model) return flow;
+  return {
+    ...flow,
+    stages: flow.stages.map((stage) => ({
+      ...stage,
+      provider: stage.provider ?? manifest.provider,
+      model: stage.model ?? manifest.model,
+    })),
+  };
+}
+
+function packRoutes(store: Store, discover: () => DiscoveredPack[], workspacesRoot: string, attachWatcher: (workspaceId: number, packName: string) => void): Route[] {
   return [
     {
       // Console "packs" view: discovered packs with installed state (user story 48).
       method: "GET",
       pattern: "/packs",
       handler: async (_req, res) => {
-        const discovered = discoverPacks(packsRoot);
+        const discovered = discover();
         sendJson(res, 200, {
           packs: discovered.map((p) => {
             const row = store.getPack(p.manifest.name);
@@ -221,7 +249,7 @@ function packRoutes(store: Store, packsRoot: string, workspacesRoot: string, att
       method: "POST",
       pattern: "/packs/:name/install",
       handler: async (_req, res, params) => {
-        const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === params.name);
+        const pack = discover().find((p) => p.manifest.name === params.name);
         if (!pack) {
           sendJson(res, 404, { error: `pack not found: ${params.name}` });
           return;
@@ -263,13 +291,13 @@ function workspaceJson(ws: WorkspaceRow) {
   return { id: ws.id, packId: ws.packId, root: ws.root, createdAt: ws.createdAt };
 }
 
-function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[] {
+function flowRoutes(store: Store, discover: () => DiscoveredPack[], engine: RunEngine): Route[] {
   function loadFlow(packName: string, flowName: string): { packDir: string; flow: FlowDefinition } | undefined {
-    const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === packName);
+    const pack = discover().find((p) => p.manifest.name === packName);
     if (!pack) return undefined;
     const flowPath = join(pack.dir, "workflows", `${flowName}.flow.yml`);
     if (!existsSync(flowPath)) return undefined;
-    return { packDir: pack.dir, flow: parseFlow(readFileSync(flowPath, "utf8")) };
+    return { packDir: pack.dir, flow: fillStageDefaults(parseFlow(readFileSync(flowPath, "utf8")), pack.manifest) };
   }
 
   return [
@@ -278,7 +306,7 @@ function flowRoutes(store: Store, packsRoot: string, engine: RunEngine): Route[]
       method: "GET",
       pattern: "/packs/:name/flows",
       handler: async (_req, res, params) => {
-        const pack = discoverPacks(packsRoot).find((p) => p.manifest.name === params.name);
+        const pack = discover().find((p) => p.manifest.name === params.name);
         if (!pack) {
           sendJson(res, 404, { error: `pack not found: ${params.name}` });
           return;

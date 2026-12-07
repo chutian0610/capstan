@@ -12,6 +12,13 @@ export interface PackManifest {
   entryFlow?: string;
   /** Directory watched for new files (default inbox). */
   watchDir?: string;
+  /**
+   * Default model provider for this pack's Stages (same philosophy as the
+   * flow declaration: the pack says what it runs on; a Stage may override).
+   */
+  provider?: string;
+  /** Default model id for this pack's Stages. */
+  model?: string;
 }
 
 export interface DiscoveredPack {
@@ -35,6 +42,32 @@ export function discoverPacks(packsRoot: string): DiscoveredPack[] {
     packs.push({ dir, manifest });
   }
   return packs;
+}
+
+/**
+ * Per-machine model overrides (pack-models.json): the pack declares which
+ * provider/model it runs on by default; a machine whose endpoints differ
+ * overrides it without editing the pack. The machine's business stays on
+ * the machine — same split as providers.json / gateways.json.
+ */
+export function applyModelOverrides(
+  packs: DiscoveredPack[],
+  overrides: Record<string, { provider?: string; model?: string }>,
+): DiscoveredPack[] {
+  const entries = Object.entries(overrides);
+  if (entries.length === 0) return packs;
+  return packs.map((pack) => {
+    const override = overrides[pack.manifest.name];
+    if (!override) return pack;
+    return {
+      ...pack,
+      manifest: {
+        ...pack.manifest,
+        provider: override.provider ?? pack.manifest.provider,
+        model: override.model ?? pack.manifest.model,
+      },
+    };
+  });
 }
 
 function readdirSorted(dir: string): string[] {
@@ -66,7 +99,7 @@ export function parsePackYml(raw: string): PackManifest | undefined {
       continue;
     }
   }
-  const { name, title, version, entryFlow, watchDir } = fields;
+  const { name, title, version, entryFlow, watchDir, provider, model } = fields;
   if (!name || !title || !version) return undefined;
   return {
     name: stripQuotes(name),
@@ -75,6 +108,8 @@ export function parsePackYml(raw: string): PackManifest | undefined {
     assetDirs: listKey === "assetDirs" ? listItems.map(stripQuotes) : [],
     ...(entryFlow ? { entryFlow: stripQuotes(entryFlow) } : {}),
     ...(watchDir ? { watchDir: stripQuotes(watchDir) } : {}),
+    ...(provider ? { provider: stripQuotes(provider) } : {}),
+    ...(model ? { model: stripQuotes(model) } : {}),
   };
 }
 

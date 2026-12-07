@@ -13,9 +13,7 @@ stages:
     skill: 作家包·起稿:围绕主题写一篇文章草稿(markdown,frontmatter 带 title 与 theme),写入 drafts/
     tools:
       - write
-    # 真模型接线冒烟(v2):draft 走声明 provider;未配置 key 时 runner 兜底 faux。
-    provider: magpie
-    model: glm-5.3-flash
+    # provider/model 由 pack.yml 继承(此 Stage 不覆盖)
   - name: edit
     skill: 编辑审查:检查文章结构与事实,结构化提出问题与推荐
     tools: []
