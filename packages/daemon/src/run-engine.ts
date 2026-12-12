@@ -421,6 +421,19 @@ export class RunEngine {
     for (;;) {
       attempts++;
       store.setStageRunStatus(stageRun.id, "running", { attempts, startedAt: stageRun.startedAt ?? new Date().toISOString() });
+      // Pre-flight leash check (ticket #19): a run that has already spent its
+      // allowance must not START another session — the post-session check
+      // below only catches overspend after the money is gone.
+      const before = store.getRun(runId)!;
+      const spentBefore = before.inputTokens + before.outputTokens - before.budgetBaseline;
+      if (runBudgetVerdict({ inputTokens: spentBefore, outputTokens: 0 }, this.budget) === "overspent") {
+        store.setStageRunStatus(stageRun.id, "parked", {
+          attempts,
+          lastGateReason: `run budget exhausted before this stage (${spentBefore} tokens spent since resume)`,
+        });
+        store.setParkedReason(runId, "run budget exhausted", "run-budget");
+        return "parked";
+      }
       // A retry must know why the last attempt was rejected — otherwise the
       // session redoes the same work blindly and burns tokens for nothing.
       // The gate's verdict is the engine's authority; hand it to the model.

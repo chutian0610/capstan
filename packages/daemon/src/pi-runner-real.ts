@@ -90,7 +90,7 @@ export class RealPiRunner implements PiRunner {
     thinkingLevel?: string;
     askTool?: boolean;
   }): Promise<SessionResult> {
-    const { session, cleanup } = await this.createSession(options);
+    const { session, cleanup } = await this.createSession({ ...options, maxOutputTokens: options.maxOutputTokens });
     this.active = session;
     try {
       const events: SessionEvent[] = [];
@@ -157,6 +157,8 @@ export class RealPiRunner implements PiRunner {
     model?: string;
     thinkingLevel?: string;
     askTool?: boolean;
+    /** Hard output cap written into the model definition (pi reads Model.maxTokens). */
+    maxOutputTokens?: number;
   }): Promise<ActiveSession> {
     // Scratch agentDir: pi requires one even with in-memory sessions; nothing
     // of ours persists there (state lives in capstan's SQLite).
@@ -175,6 +177,10 @@ export class RealPiRunner implements PiRunner {
     const key = options.provider && options.model
       ? (this.options.providerKeys?.for(options.provider) ?? null)
       : null;
+    // The leash is enforced at the MODEL level: pi takes the request cap
+    // from Model.maxTokens, so the engine's budget is written into the model
+    // definition — the model cannot produce past it (ticket #19).
+    const maxTokens = options.maxOutputTokens ?? 16_384;
     // The built-in catalog is keyed by literal provider/model unions; a
     // runtime lookup needs a widened signature.
     const lookupBuiltin = getBuiltinModel as unknown as (provider: string, model: string) => Model<string> | undefined;
@@ -187,6 +193,7 @@ export class RealPiRunner implements PiRunner {
           options.model,
           key,
           this.options.customGateways?.[options.provider],
+          maxTokens,
         )
       : null;
     if (modelsJson) writeFileSync(join(agentDir, "models.json"), modelsJson);
@@ -196,7 +203,7 @@ export class RealPiRunner implements PiRunner {
     let model: Model<string>;
     if (builtinModel && key && options.provider) {
       await authStorage.modify(options.provider, async () => ({ type: "api_key", key }));
-      model = builtinModel as unknown as Model<string>;
+      model = { ...(builtinModel as unknown as Model<string>), maxTokens };
     } else if (modelsJson && options.provider && options.model) {
       // Custom gateway: pi resolves the provider from models.json (config
       // layer); the key interpolates from the environment at request time.
@@ -211,7 +218,7 @@ export class RealPiRunner implements PiRunner {
         reasoning: false,
         input: ["text"],
         contextWindow: 128000,
-        maxTokens: 16384,
+        maxTokens,
       } as unknown as Model<string>;
     } else {
       // Faux fallback (no provider/model named, or no key): scripted responses,
@@ -393,7 +400,7 @@ export function collectAskCall(event: unknown): { question: string; recommended:
  * the models it declares). The key interpolates from the environment
  * (`$NAME`), so no plaintext secret lands on disk.
  */
-function customGatewayModelsJson(provider: string, modelId: string, key: string, baseUrl?: string): string {
+function customGatewayModelsJson(provider: string, modelId: string, key: string, baseUrl?: string, maxTokens = 16_384): string {
   const envName = `CAPSTAN_${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
   process.env[envName] = key;
   return JSON.stringify(
@@ -406,7 +413,7 @@ function customGatewayModelsJson(provider: string, modelId: string, key: string,
           api: "openai-completions",
           apiKey: `$${envName}`,
           authHeader: true,
-          models: [{ id: modelId, name: modelId, reasoning: true, contextWindow: 200000, maxTokens: 16384 }],
+          models: [{ id: modelId, name: modelId, reasoning: true, contextWindow: 200000, maxTokens }],
         },
       },
     },
