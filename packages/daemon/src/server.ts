@@ -92,10 +92,15 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
       cron,
       pollMs: options.schedulePollMs ?? 30_000,
       onFire: () => {
+        // Reload the flow at fire time (ADR-0004 applies to each RUN's
+        // snapshot — a NEW run should run the NEW declaration, same as the
+        // watch path does; capturing the startup copy would freeze it).
+        const current = loadEntryFlow(discover, packNameOf(workspaceId));
+        if (!current) return;
         // DailyCap throws DailyCapReachedError; swallow — scheduler retries
         // next minute, recovers naturally tomorrow (user story 32).
         try {
-          engine.startRun({ workspaceId, flow, trigger: "schedule", inputs: {} });
+          engine.startRun({ workspaceId, flow: current, trigger: "schedule", inputs: {} });
         } catch (error) {
           if (!(error instanceof DailyCapReachedError)) throw error;
         }
@@ -104,6 +109,13 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
     trigger.start();
     scheduleTriggers.push(trigger);
   };
+  /** The pack a workspace instantiates (workspace → pack name). */
+  const packNameOf = (workspaceId: number): string => {
+    const ws = options.store.getWorkspace(workspaceId);
+    const packRow = ws ? options.store.listPacks().find((p) => p.id === ws.packId) : undefined;
+    return packRow?.name ?? "";
+  };
+
   const attachWatcher = (workspaceId: number, packName: string): void => {
     const ws = options.store.getWorkspace(workspaceId);
     if (!ws) return;
@@ -153,7 +165,7 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   const routes: Route[] = [
     ...debugRoutes(options.runner),
     ...systemRoutes(),
-    ...packRoutes(options.store, discover, workspacesRoot, attachWatcher),
+    ...packRoutes(options.store, discover, workspacesRoot, attachWatcher, attachSchedule),
     ...flowRoutes(options.store, discover, engine),
     ...modelRoutes(discover, packOverrides, options.stateRoot, options.modelCatalog),
   ];
@@ -235,7 +247,13 @@ function fillStageDefaults(
   };
 }
 
-function packRoutes(store: Store, discover: () => DiscoveredPack[], workspacesRoot: string, attachWatcher: (workspaceId: number, packName: string) => void): Route[] {
+function packRoutes(
+  store: Store,
+  discover: () => DiscoveredPack[],
+  workspacesRoot: string,
+  attachWatcher: (workspaceId: number, packName: string) => void,
+  attachSchedule: (workspaceId: number, flow: FlowDefinition) => void,
+): Route[] {
   return [
     {
       // Console "packs" view: discovered packs with installed state (user story 48).
@@ -269,7 +287,14 @@ function packRoutes(store: Store, discover: () => DiscoveredPack[], workspacesRo
           return;
         }
         const result = installPack(store, pack, resolve(workspacesRoot));
-        if (result.created) attachWatcher(result.workspaceId, pack.manifest.name);
+        if (result.created) {
+          attachWatcher(result.workspaceId, pack.manifest.name);
+          // The pack's declared schedule mounts at install time too — not
+          // only on daemon restart (that seam is exactly how v1 shipped the
+          // feature dead: install never mounted it, parsing never read it).
+          const entryFlow = loadEntryFlow(discover, pack.manifest.name);
+          if (entryFlow) attachSchedule(result.workspaceId, entryFlow);
+        }
         const ws = store.getWorkspace(result.workspaceId)!;
         sendJson(res, result.created ? 201 : 200, {
           installed: true,

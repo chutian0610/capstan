@@ -25,6 +25,8 @@ export interface FlowWatch {
 export interface FlowTrigger {
   manual: { inputs: ManualInputField[] };
   watch?: FlowWatch;
+  /** Cron schedule ("m h dom mon dow"); the daemon mounts a trigger for it. */
+  schedule?: { cron: string };
 }
 
 export interface FlowStage {
@@ -100,6 +102,14 @@ export function parseFlow(raw: string): FlowDefinition {
       stages.push(stage);
     }
   }
+  const scheduleNode = triggersNode.value.nodes.schedule;
+  let schedule: { cron: string } | undefined;
+  if (scheduleNode && scheduleNode.kind === "mapping") {
+    const cronNode = scheduleNode.value.nodes.cron;
+    if (cronNode && cronNode.kind === "scalar" && cronNode.value) {
+      schedule = { cron: cronNode.value };
+    }
+  }
   const watchNode = triggersNode.value.nodes.watch;
   let watch: FlowWatch | undefined;
   if (watchNode && watchNode.kind === "mapping") {
@@ -116,7 +126,11 @@ export function parseFlow(raw: string): FlowDefinition {
   return {
     name,
     title,
-    triggers: { manual: { inputs }, ...(watch ? { watch } : {}) },
+    triggers: {
+      manual: { inputs },
+      ...(watch ? { watch } : {}),
+      ...(schedule ? { schedule } : {}),
+    },
     stages,
   };
 }

@@ -40,19 +40,18 @@ export class ScheduleTrigger {
     const now = this.options.now?.() ?? new Date();
     if (!this.fields) return;
     const [minutes, hours, dom, month, dow] = this.fields;
-    if (
+    const matches =
       minutes!.includes(now.getMinutes()) &&
       hours!.includes(now.getHours()) &&
       dom!.includes(now.getDate()) &&
       month!.includes(now.getMonth() + 1) &&
-      dow!.includes(now.getDay())
-    ) {
-      // Fire at most once per minute: remember the last fired minute.
-      const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
-      if (this.lastFired === key) return;
-      this.lastFired = key;
-      this.options.onFire(now);
-    }
+      dow!.includes(now.getDay());
+    if (!matches) return;
+    // Fire at most once per minute: remember the last fired minute.
+    const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    if (this.lastFired === key) return;
+    this.lastFired = key;
+    this.options.onFire(now);
   }
 
   private lastFired: string | null = null;

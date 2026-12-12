@@ -15,6 +15,8 @@ export interface ServeOptions {
   packsRoot?: string;
   /** Watch debounce window override (tests shorten it); default 30s. */
   watchDebounceMs?: number;
+  /** Schedule poll interval override (tests shorten it); default 30s. */
+  schedulePollMs?: number;
   /** Leash settings override (tests); spec defaults otherwise. */
   budget?: import("./budget.ts").BudgetConfig;
   /** Runner override (tests); real vendored pi (faux model) by default. */
@@ -131,6 +133,7 @@ export async function serve(options: ServeOptions = {}): Promise<StartedDaemon> 
     stateRoot: dir.root,
     packsRoot: options.packsRoot,
     watchDebounceMs: options.watchDebounceMs,
+    schedulePollMs: options.schedulePollMs,
     budget: options.budget,
     packModelOverrides: loadPackModelOverrides(dir.root),
     modelCatalog,
