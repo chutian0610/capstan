@@ -45,26 +45,36 @@ test("commitGate: hash mismatch → reject with both hash prefixes", () => {
   assert.match((verdict as any).reason, /mismatch/);
 });
 
-test("commitGate: web provenance without URL → reject; with URL passes (snapshot optional)", () => {
+test("commitGate: web provenance without URL → reject; unverifiable snapshot → reject (ticket #18)", () => {
   const noUrl = commitGate(
     { path: "wiki/w.md", content: entry("x", "h"), provenance: { kind: "web", sourceHash: "h" } },
     null,
   );
   assert.equal(noUrl.decision, "reject");
-  // Web sources verify against a snapshot only when the caller captured one;
-  // without it the recorded snapshot hash stands (T11 fetches and hashes).
-  const withUrl = commitGate(
+  // Ticket #18: a declared URL+hash without the captured snapshot is just
+  // the model's word — unverifiable entries are rejected, not waved through.
+  const unverifiable = commitGate(
     { path: "wiki/w.md", content: entry("u", "h"), provenance: { kind: "web", url: "u", sourceHash: "h" } },
     null,
   );
-  assert.equal(withUrl.decision, "pass");
-  assert.match((withUrl as any).fingerprint, /^web:u@/);
+  assert.equal(unverifiable.decision, "reject");
+  assert.match((unverifiable as any).reason, /unverifiable/);
+  // A snapshot that hashes to something else proves the entry wrong.
   const withBadSnapshot = commitGate(
     { path: "wiki/w.md", content: entry("u", "h"), provenance: { kind: "web", url: "u", sourceHash: "h" } },
     "different snapshot content",
   );
   assert.equal(withBadSnapshot.decision, "reject");
   assert.match((withBadSnapshot as any).reason, /mismatch/);
+  const body = "captured page body";
+  // Same algorithm the gate uses (path-prefixed hash).
+  const matching = hashLocalFile("u", body);
+  const withSnapshot = commitGate(
+    { path: "wiki/w.md", content: entry("u", matching), provenance: { kind: "web", url: "u", sourceHash: matching } },
+    body,
+  );
+  assert.equal(withSnapshot.decision, "pass");
+  assert.match((withSnapshot as any).fingerprint, /^web:u@/);
 });
 
 test("externalEditConflict: produced vs on-disk divergence detected", () => {

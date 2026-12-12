@@ -7,6 +7,7 @@ import { request } from "node:http";
 import { FakePiRunner } from "../src/fake-pi-runner.ts";
 import { serve } from "../src/serve.ts";
 import { webFingerprint, webEntryFrontmatter } from "../src/web-fetch.ts";
+import { hashLocalFile } from "../src/provenance.ts";
 import type { StartedDaemon } from "../src/server.ts";
 
 const daemons: StartedDaemon[] = [];
@@ -33,7 +34,9 @@ test("webFingerprint: url + snapshot hash, frontmatter block well-formed", () =>
 
 // ---- research flow through the daemon ----
 
-const RESEARCH_SNAPSHOT = "feedbeef1234567890";
+const RESEARCH_BODY = "抓取到的页面原文:SM-2 间隔复习算法的来源内容。";
+// Hash over (url\u0000 body) — the same algorithm the commit gate verifies with.
+const RESEARCH_SNAPSHOT = hashLocalFile("https://example.com/research", RESEARCH_BODY);
 const researchEntry = `---
 title: 研究草稿
 source: https://example.com/research
@@ -124,9 +127,9 @@ async function startResearchDaemon() {
       "        requireProvenance: true",
     ].join("\n"),
   );
-  // Web source content is fetched material — the commit gate hashes the
-  // recorded source; for web entries the snapshot hash stands (sourceContent=null
-  // path in commitGate). Seed nothing.
+  // The commit gate verifies a web entry against the SNAPSHOT the fetch tool
+  // persisted (ticket #18): seed .snapshots/<hash> with the body the hash
+  // was computed over. Same algorithm as hashLocalFile(path-prefixed).
   const runner = new FakePiRunner([
     { jsonl: researchStageJsonl("explore") },
     { jsonl: researchStageJsonl("draft") },
@@ -137,8 +140,16 @@ async function startResearchDaemon() {
   daemons.push(daemon);
   await httpJson(daemon, "POST", "/packs/learning/install");
   const packs = await httpJson(daemon, "GET", "/packs");
+  const wsRoot = packs.json.packs.find((p: { name: string }) => p.name === "learning").workspace.root;
   const workspaceId = packs.json.packs.find((p: { name: string }) => p.name === "learning").workspace.id;
-  return { daemon, workspaceId };
+  // The snapshot the entry's declared hash was computed over (fetch tool
+  // persists these at fetch time; the gate verifies against them).
+  const snapshotHash = hashLocalFile("https://example.com/research", RESEARCH_BODY);
+  mkdirSync(join(wsRoot, ".snapshots"), { recursive: true });
+  writeFileSync(join(wsRoot, ".snapshots", snapshotHash), RESEARCH_BODY);
+  // And the entry's frontmatter must declare THAT hash (the fixture's fake
+  // one would now be rejected as unverifiable — by design).
+  return { daemon, workspaceId, snapshotHash };
 }
 
 function httpJson(daemon: StartedDaemon, method: string, path: string, body?: unknown) {

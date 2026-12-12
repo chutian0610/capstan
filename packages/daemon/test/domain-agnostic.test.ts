@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
@@ -177,4 +177,24 @@ test("the engine source never mentions a pack's name", () => {
   for (const forbidden of ['"learning"', '"writer"', "learning/", "writer/", "learning\\", "writer\\"]) {
     assert.ok(!engine.includes(forbidden), `run-engine.ts must not reference pack name: ${forbidden}`);
   }
+});
+
+test("no fabricated provenance fingerprints anywhere in the daemon (#18)", async () => {
+  // GLOSSARY「出处指纹」: 无指纹的条目物理进不了库 — the old code wrote a
+  // made-up `local:<path>@no-provenance` into the assets table instead of
+  // refusing. The daemon source must never fabricate one again.
+  const srcDir = join(new URL("..", import.meta.url).pathname, "src");
+  const offenders: string[] = [];
+  const walk = (dir: string): void => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (p.endsWith(".ts")) {
+        const text = readFileSync(p, "utf8");
+        if (text.includes("no-provenance")) offenders.push(p);
+      }
+    }
+  };
+  walk(srcDir);
+  assert.deepEqual(offenders, []);
 });

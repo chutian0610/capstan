@@ -14,6 +14,13 @@ export interface FetchResult {
   content: string;
   /** SHA-256 of the raw snapshot (provenance source_hash). */
   snapshotHash: string;
+  /**
+   * The raw body the snapshot hash was computed over. The fetch tool PERSISTS
+   * it in the workspace (.snapshots/<hash>) so the commit gate can verify a
+   * web entry's declared hash against the captured bytes — without the
+   * snapshot on disk, "URL + hash" is just the model's word (ticket #18).
+   */
+  raw: string;
   fetchedAt: string;
 }
 
@@ -28,6 +35,7 @@ export async function fetchWeb(url: string): Promise<FetchResult> {
     url,
     content,
     snapshotHash: createHash("sha256").update(raw).digest("hex"),
+    raw,
     fetchedAt: new Date().toISOString(),
   };
 }

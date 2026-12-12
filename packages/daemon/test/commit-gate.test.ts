@@ -186,3 +186,30 @@ test("external edit during run → parked, engine never overwrites", async () =>
   // The user's content survives untouched.
   assert.equal(readFileSync(target, "utf8"), "用户手工编辑的内容");
 });
+
+test("a rejected entry is not swept into git by a LATER successful commit (#18)", async () => {
+  // The old bug: gitCommitAll used `git add -A`, so a candidate rejected in
+  // run 1 (its file already written by the session) got committed by run 2's
+  // success — "拒收即不存在" broken at the git layer.
+  const bad = goodCommitJsonl("deadbeefdead");
+  const good = goodCommitJsonl(hashLocalFile(SOURCE_REL, SOURCE_CONTENT));
+  const runner = new FakePiRunner([
+    { jsonl: bad }, { jsonl: bad }, { jsonl: bad }, // run 1: rejected ×3 → parked
+    { jsonl: good }, // run 2: same flow, a VALID entry → commit succeeds
+  ]);
+  const { daemon, workspaceId, workspaceRoot } = await startCommitDaemon(runner);
+  const started1 = await httpJson(daemon, "POST", "/packs/gated/flows/ingest/runs", { workspaceId, inputs: {} });
+  await waitForRunStatus(daemon, started1.json.runId, ["parked"]);
+
+  // Run 2 (same stage, now with valid provenance) commits successfully.
+  const started2 = await httpJson(daemon, "POST", "/packs/gated/flows/ingest/runs", { workspaceId, inputs: {} });
+  const run2 = await waitForRunStatus(daemon, started2.json.runId, ["completed"]);
+  assert.equal(run2.status, "completed");
+
+  // Run 2's commit exists — but run 1's REJECTED entry was never on disk,
+  // so it cannot be in the history at all.
+  const names = git(workspaceRoot, "log", "--all", "--diff-filter=A", "--name-only", "--pretty=format:");
+  assert.match(names, /wiki\/entry\.md/, "the valid entry landed");
+  const assets = await httpJson(daemon, "GET", `/workspaces/${workspaceId}/assets`);
+  assert.equal(assets.json.assets.length, 1, "only the valid entry is in the store");
+});

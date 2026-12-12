@@ -143,6 +143,8 @@ test("writer pack installs, form schema renders, gated path lands via writer/pub
   // Article landed and is indexed.
   const assets = await httpJson(daemon, "GET", `/workspaces/${ws.id}/assets`);
   assert.equal(assets.json.assets.length, 1);
-  assert.match(assets.json.assets[0].fingerprint, /^local:/);
+  // Own writing: fingerprint is the entry's own content hash (self:…),
+  // real and verifiable — the fabricated local:…@no-provenance is gone (#18).
+  assert.match(assets.json.assets[0].fingerprint, /^self:drafts\//);
 });
 

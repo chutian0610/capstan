@@ -1,7 +1,7 @@
 import { artifactsGate, retryDecision, type ArtifactCandidate, type GateVerdict } from "./gates.ts";
 import type { FlowDefinition, FlowStage } from "./flow.ts";
 import { commitGate, externalEditConflict, hashLocalFile, type CommitCandidate } from "./provenance.ts";
-import { gitCommitAll } from "./install.ts";
+import { gitCommitPaths } from "./install.ts";
 import { dailyCapVerdict, dayKey, runBudgetVerdict, truncateForInjection, DEFAULT_BUDGET, type BudgetConfig } from "./budget.ts";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -583,20 +583,23 @@ export class RunEngine {
     if (options.fileScope && scoped.length === 0) {
       return { reason: `no entry for ${options.fileScope} in the produced files`, conflict: false };
     }
+    const committedDirs = new Set<string>();
     for (const artifact of scoped) {
       // The entry's frontmatter carries its own provenance; the gate hashes
       // the declared source path/URL and compares against the recorded hash.
       const declared = parseFrontmatterProvenance(artifact.content);
       let fingerprint: string;
       if (!declared) {
-        // publish semantics: own writing lands without external provenance.
+        // publish semantics: own writing lands without external provenance —
+        // provenance is intrinsic. The fingerprint is the entry's OWN content
+        // hash: real and verifiable, never a fabricated placeholder (#18).
         if (options.requireProvenance) {
           return { reason: `${artifact.path}: entry lacks source/source_hash frontmatter`, conflict: false };
         }
-        fingerprint = `local:${artifact.path}@no-provenance`;
+        fingerprint = `self:${artifact.path}@${hashLocalFile(artifact.path, artifact.content).slice(0, 12)}`;
       } else {
-      // Web sources (http/https) verify against the fetch-time snapshot hash —
-      // the snapshot isn't on disk. Local sources hash-verify against the file.
+      // Local sources verify against the file on disk; web sources against
+      // the snapshot the fetch tool persisted at capture time (#18).
       const isWeb = /^https?:\/\//.test(declared!.source);
       const candidate: CommitCandidate = {
         path: artifact.path,
@@ -605,16 +608,19 @@ export class RunEngine {
           ? { kind: "web", url: declared!.source, sourceHash: declared!.sourceHash }
           : { kind: "local", path: declared!.source, sourceHash: declared!.sourceHash },
       };
-      // Source content: the original file in the workspace inbox, if present.
-      const sourcePath = isWeb ? null : join(workspaceRoot, declared!.source);
       let sourceContent: string | null = null;
-      if (sourcePath && existsSync(sourcePath)) {
-        sourceContent = readFileSync(sourcePath, "utf8");
+      if (isWeb) {
+        const snapshotPath = join(workspaceRoot, ".snapshots", declared!.sourceHash);
+        if (existsSync(snapshotPath)) sourceContent = readFileSync(snapshotPath, "utf8");
+      } else {
+        const sourcePath = join(workspaceRoot, declared!.source);
+        if (existsSync(sourcePath)) sourceContent = readFileSync(sourcePath, "utf8");
       }
       const verdict = commitGate(candidate, sourceContent);
       if (verdict.decision === "reject") return { reason: `${artifact.path}: ${verdict.reason}`, conflict: false };
       fingerprint = verdict.fingerprint;
       } // end provenance block
+      committedDirs.add(artifact.path.split("/")[0] ?? artifact.path);
       // External-edit check: never silently overwrite (user story 37).
       const target = join(workspaceRoot, artifact.path);
       if (existsSync(target)) {
@@ -637,8 +643,12 @@ export class RunEngine {
         runId,
       });
     }
-    if (artifacts.length > 0)
-      gitCommitAll(workspaceRoot, `capstan: run #${runId} committed ${artifacts.length} entr${artifacts.length === 1 ? "y" : "ies"}`);
+    if (committedDirs.size > 0)
+      gitCommitPaths(
+        workspaceRoot,
+        `capstan: run #${runId} committed ${scoped.length} entr${scoped.length === 1 ? "y" : "ies"}`,
+        [...committedDirs],
+      );
     return "pass";
   }
 }

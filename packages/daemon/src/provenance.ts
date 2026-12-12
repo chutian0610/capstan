@@ -54,17 +54,25 @@ export function commitGate(candidate: CommitCandidate, sourceContent: string | n
   if (!/source:\s*\S/.test(candidate.content) || !/source_hash:\s*\S/.test(candidate.content)) {
     return { decision: "reject", reason: "entry frontmatter lacks source/source_hash fields" };
   }
-  // Local sources hash-verify against the actual source content. Web sources
-  // verify only when the caller supplies the captured snapshot; the snapshot
-  // hash itself was recorded at fetch time (T11).
-  if (p.kind === "local" || sourceContent !== null) {
-    const expected = hashLocalFile(p.path ?? p.url ?? "", sourceContent ?? "");
-    if (p.sourceHash !== expected) {
-      return {
-        decision: "reject",
-        reason: `provenance hash mismatch: declared ${p.sourceHash.slice(0, 8)}…, source hashes to ${expected.slice(0, 8)}…`,
-      };
-    }
+  // Verify against the ACTUAL source bytes: local = the file on disk, web =
+  // the captured snapshot. Unavailable source = unverifiable entry = reject
+  // (ticket #18: the model declaring a URL+hash is the model's word, not a
+  // fact — spec's engine-decides thesis).
+  if (sourceContent === null) {
+    return {
+      decision: "reject",
+      reason:
+        p.kind === "web"
+          ? "web provenance unverifiable: fetch snapshot missing from the workspace"
+          : "local provenance unverifiable: source file missing from the workspace",
+    };
+  }
+  const expected = hashLocalFile(p.path ?? p.url ?? "", sourceContent);
+  if (p.sourceHash !== expected) {
+    return {
+      decision: "reject",
+      reason: `provenance hash mismatch: declared ${p.sourceHash.slice(0, 8)}…, source hashes to ${expected.slice(0, 8)}…`,
+    };
   }
   const fingerprint = `${p.kind === "local" ? `local:${p.path}` : `web:${p.url}`}@${p.sourceHash.slice(0, 12)}`;
   return { decision: "pass", fingerprint };

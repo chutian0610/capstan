@@ -43,6 +43,18 @@ function initGit(root: string): void {
   }
 }
 
+/**
+ * Commit ONLY the given paths (ticket #18): the commit gate lands entries in
+ * the ASSET directories the pack declared — `git add -A` would sweep rejected
+ * candidates and inbox source documents into the history, breaking "commit
+ * gate 拒收即不存在".
+ */
+export function gitCommitPaths(root: string, message: string, paths: string[]): void {
+  if (paths.length === 0) return;
+  execFileSync("git", ["add", "--", ...paths], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", message], { cwd: root, stdio: "pipe" });
+}
+
 export function gitCommitAll(root: string, message: string, options: { allowEmpty?: boolean } = {}): void {
   const args = ["add", "-A"];
   execFileSync("git", args, { cwd: root, stdio: "ignore" });

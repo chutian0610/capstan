@@ -14,7 +14,7 @@ import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import type { Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import * as typebox from "typebox";
 import { fetchWeb } from "./web-fetch.ts";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import type { PiRunner, SessionEvent, SessionResult } from "./pi-runner.ts";
@@ -430,6 +430,12 @@ function createFetchTool(_cwd: string): import("@earendil-works/pi-coding-agent"
     async execute(_toolCallId: string, params: { url: string }) {
       try {
         const result = await fetchWeb(params.url);
+        // Persist the captured snapshot: the commit gate verifies a web
+        // entry's declared hash against THESE bytes (ticket #18 — without
+        // the snapshot on disk, the hash is just the model's word).
+        const snapshotDir = join(_cwd, ".snapshots");
+        mkdirSync(snapshotDir, { recursive: true });
+        writeFileSync(join(snapshotDir, result.snapshotHash), result.raw);
         return {
           isError: false,
           content: [
