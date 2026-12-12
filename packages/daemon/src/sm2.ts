@@ -67,3 +67,54 @@ export function parseReviewFrontmatter(frontmatter: Record<string, unknown>): Re
     streak: typeof frontmatter.streak === "number" ? frontmatter.streak : 0,
   };
 }
+
+/**
+ * Apply a review answer to the entry's file: read its frontmatter state,
+ * grade it, and rewrite the schedule fields IN PLACE (due/intervalDays/ease/
+ * streak). The regex bug this replaces built its pattern from a template
+ * string with a stray `', 'm` inside — every answer appended a duplicate set
+ * of keys instead of updating the existing ones.
+ *
+ * Domain logic lives here (not in the HTTP route — the route only parses the
+ * request and calls this). Returns the fields written, for the response.
+ */
+export function applyReviewAnswerToFile(
+  entryPath: string,
+  grade: Grade,
+  today: Date,
+  io: { read(): string | null; write(content: string): void },
+): { due: string; intervalDays: number; ease: number; streak: number } {
+  const content = io.read();
+  let state = NEW_CARD;
+  if (content) {
+    const fm = /^---\n([\s\S]*?)\n---/.exec(content);
+    if (fm) {
+      const fields: Record<string, unknown> = {};
+      for (const line of fm[1]!.split("\n")) {
+        const kv = /^([A-Za-z][A-Za-z0-9_]*):\s*(.*)$/.exec(line.trim());
+        if (kv) {
+          const v = kv[2]!.trim();
+          fields[kv[1]!] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+        }
+      }
+      state = parseReviewFrontmatter(fields);
+    }
+  }
+  const outcome = applyGrade(state, grade);
+  const fmFields = frontmatterFor(outcome, today);
+  if (content) {
+    const withField = (text: string, key: string, value: unknown): string => {
+      // Correct anchors this time: update the existing key in place, append
+      // into the frontmatter only when it is genuinely absent.
+      const re = new RegExp(`^(${key}:).*$`, "m");
+      if (re.test(text)) return text.replace(new RegExp(`^(${key}:).*$`, "m"), `$1 ${value}`);
+      if (/^---\n/.test(text)) return text.replace(/^---\n/, `---\n${key}: ${value}\n`);
+      return text;
+    };
+    let updated = content;
+    for (const [key, value] of Object.entries(fmFields)) updated = withField(updated, key, value);
+    updated = withField(updated, "streak", outcome.streak);
+    io.write(updated);
+  }
+  return { due: String(fmFields.due), intervalDays: fmFields.intervalDays, ease: outcome.ease, streak: outcome.streak };
+}

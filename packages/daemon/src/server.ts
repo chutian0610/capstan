@@ -12,7 +12,7 @@ import { parseFlow, type FlowDefinition } from "./flow.ts";
 import { DailyCapReachedError, RunEngine } from "./run-engine.ts";
 import { WatchTrigger } from "./watch-trigger.ts";
 import { ScheduleTrigger, flowSchedule } from "./schedule-trigger.ts";
-import { applyGrade, frontmatterFor, parseReviewFrontmatter, NEW_CARD, type Grade } from "./sm2.ts";
+import { applyReviewAnswerToFile, type Grade } from "./sm2.ts";
 import { SseHub } from "./sse.ts";
 import { sendConsole } from "./console.ts";
 import { matchRoute, sendJson, readJsonBody, type Route } from "./router.ts";
@@ -425,40 +425,16 @@ function flowRoutes(store: Store, discover: () => DiscoveredPack[], engine: RunE
         const ws = store.getWorkspace(run.workspaceId)!;
         const { readFileSync, writeFileSync, existsSync } = await import("node:fs");
         const entryPath = join(ws.root, entry);
-        let state = NEW_CARD;
-        let content = "";
-        if (existsSync(entryPath)) {
-          content = readFileSync(entryPath, "utf8");
-          const fm = /^---\n([\s\S]*?)\n---/.exec(content);
-          if (fm) {
-            const fields: Record<string, unknown> = {};
-            for (const line of fm[1]!.split("\n")) {
-              const kv = /^([A-Za-z][A-Za-z0-9_]*):\s*(.*)$/.exec(line.trim());
-              if (kv) {
-                const v = kv[2]!.trim();
-                fields[kv[1]!] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
-              }
-            }
-            state = parseReviewFrontmatter(fields);
-          }
-        }
-        const outcome = applyGrade(state, grade as Grade);
-        const fmFields = frontmatterFor(outcome, new Date());
-        store.addReviewRecord(runId, entry, grade, outcome);
-        // Rewrite frontmatter fields in the workspace file (due/intervalDays/ease/streak).
-        if (content) {
-          let updated = content;
-          for (const [key, value] of Object.entries(fmFields)) {
-            const re = new RegExp(`^(${key}:).*$', 'm`);
-            if (re.test(updated)) updated = updated.replace(new RegExp(`^(${key}:).*`, "m"), `$1 ${value}`);
-            else if (/^---\n/.test(updated)) updated = updated.replace(/^---\n/, `---\n${key}: ${value}\n`);
-          }
-          const streakRe = new RegExp(`^(streak:).*`, "m");
-          if (streakRe.test(updated)) updated = updated.replace(streakRe, `streak: ${outcome.streak}`);
-          else if (/^---\n/.test(updated)) updated = updated.replace(/^---\n/, `---\nstreak: ${outcome.streak}\n`);
-          writeFileSync(entryPath, updated);
-        }
-        sendJson(res, 200, { recorded: true, entry, grade, due: fmFields.due, intervalDays: fmFields.intervalDays });
+        const fields = applyReviewAnswerToFile(entryPath, grade as Grade, new Date(), {
+          read: () => (existsSync(entryPath) ? readFileSync(entryPath, "utf8") : null),
+          write: (updated: string) => writeFileSync(entryPath, updated),
+        });
+        store.addReviewRecord(runId, entry, grade, {
+          intervalDays: fields.intervalDays,
+          ease: fields.ease,
+          streak: fields.streak,
+        });
+        sendJson(res, 200, { recorded: true, entry, grade, due: fields.due, intervalDays: fields.intervalDays });
       },
     },
     {
@@ -554,11 +530,12 @@ function flowRoutes(store: Store, discover: () => DiscoveredPack[], engine: RunE
         const pending = store
           .listRuns()
           .filter((r) => r.status === "parked")
-          .flatMap((r) =>
-            store
+          .flatMap((r) => {
+            const askCards = store
               .listAskGates(r.id)
               .filter((g) => g.status === "open")
               .map((gate) => ({
+                kind: "ask" as const,
                 gateId: gate.id,
                 runId: r.id,
                 flowName: r.flowName,
@@ -566,8 +543,24 @@ function flowRoutes(store: Store, discover: () => DiscoveredPack[], engine: RunE
                 question: gate.question,
                 recommended: gate.recommended,
                 createdAt: gate.createdAt,
-              })),
-          );
+              }));
+            // 复习卡(review 门,ticket #20):题目在 DB(ADR-0003)。
+            const reviewCards =
+              r.parkedTier === "review"
+                ? store.listReviewQuestions(r.id).map((q) => ({
+                    kind: "review" as const,
+                    gateId: 0,
+                    runId: r.id,
+                    flowName: r.flowName,
+                    stageIndex: -1,
+                    question: q.question,
+                    recommended: null as string | null,
+                    createdAt: "",
+                    entryPath: q.entryPath,
+                  }))
+                : [];
+            return [...askCards, ...reviewCards];
+          });
         sendJson(res, 200, { pending });
       },
     },

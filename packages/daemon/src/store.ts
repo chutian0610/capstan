@@ -162,6 +162,16 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE runs ADD COLUMN budget_baseline INTEGER NOT NULL DEFAULT 0;
   `,
+  // 0010 — review questions (ADR-0003: 题目也是运行数据,入 DB 不入 git — #20)
+  `
+  CREATE TABLE review_questions (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    entry_path TEXT NOT NULL,
+    question TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  `,
   // 0009 — review records (T12: ADR-0003 — answers live in the DB, not git).
   `
   CREATE TABLE review_records (
@@ -454,6 +464,26 @@ export class Store {
         "INSERT INTO review_records (run_id, entry_path, grade, interval_days, ease, streak, answered_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       )
       .run(runId, entryPath, grade, outcome.intervalDays, outcome.ease, outcome.streak, new Date().toISOString());
+  }
+
+  /** The questions a review run parked with (ADR-0003: in the DB, not git). */
+  addReviewQuestions(runId: number, questions: Array<{ entryPath: string; question: string }>): void {
+    const insert = this.db.prepare(
+      "INSERT INTO review_questions (run_id, entry_path, question, created_at) VALUES (?, ?, ?, ?)",
+    );
+    const now = new Date().toISOString();
+    const tx = this.db.transaction((items: Array<{ entryPath: string; question: string }>) => {
+      for (const q of items) insert.run(runId, q.entryPath, q.question, now);
+    });
+    tx(questions);
+  }
+
+  listReviewQuestions(runId: number): Array<{ id: number; runId: number; entryPath: string; question: string }> {
+    return this.db
+      .prepare(
+        "SELECT id, run_id AS runId, entry_path AS entryPath, question FROM review_questions WHERE run_id = ? ORDER BY id",
+      )
+      .all(runId) as Array<{ id: number; runId: number; entryPath: string; question: string }>;
   }
 
   listReviewRecords(runId: number): Array<{ id: number; runId: number; entryPath: string; grade: string; intervalDays: number; ease: number; streak: number; answeredAt: string }> {

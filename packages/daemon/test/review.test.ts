@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { request } from "node:http";
-import { FakePiRunner } from "../src/fake-pi-runner.ts";
 import { serve } from "../src/serve.ts";
+import { FakePiRunner } from "../src/fake-pi-runner.ts";
 import { applyGrade, frontmatterFor, parseReviewFrontmatter, NEW_CARD } from "../src/sm2.ts";
 import type { StartedDaemon } from "../src/server.ts";
 
@@ -216,4 +216,62 @@ test("review-finish on a non-awaiting run 409s", async () => {
   const again = await httpJson(daemon, "POST", "/runs/1/review-finish", {});
   assert.equal(again.status, 409);
   void existsSync;
+});
+
+const repoRoot = join(new URL("../../..", import.meta.url).pathname);
+const vendoredPacksRoot = join(repoRoot, "packages", "packs");
+test("出厂 review flow:产题 → Parked 等人 → 作答 → completed(#20 闭环)", async () => {
+  // Ticket #20: the shipped pack's review flow had NO review gate, so the
+  // run completed without waiting for a human. The closed loop must hold on
+  // the VENDORED pack, not a hand-built test flow.
+  const repoRoot = join(new URL("../../..", import.meta.url).pathname);
+  const questionsJson = JSON.stringify([
+    { entry: "wiki/due-entry.md", question: "间隔复习为什么比重读有效?" },
+  ]);
+  const generateJsonl = [
+    JSON.stringify({ type: "artifact", path: "reviews/questions.json", content: questionsJson }),
+    JSON.stringify({ type: "usage", inputTokens: 3, outputTokens: 3 }),
+    JSON.stringify({ type: "session_end", reason: "completed" }),
+  ].join("\n");
+  const stateRoot = freshTempRoot();
+  tempRoots.push(stateRoot);
+  const daemon = await serve({ stateRoot, packsRoot: vendoredPacksRoot, runner: new FakePiRunner([{ jsonl: generateJsonl }]) });
+  daemons.push(daemon);
+  daemons.push(daemon);
+  await httpJson(daemon, "POST", "/packs/learning/install");
+  const packs = await httpJson(daemon, "GET", "/packs");
+  const ws = packs.json.packs.find((p: { name: string }) => p.name === "learning").workspace;
+
+  // One entry at due date (frontmatter the review flow scans for).
+  mkdirSync(join(ws.root, "wiki"), { recursive: true });
+  writeFileSync(
+    join(ws.root, "wiki", "due-entry.md"),
+    "---\ntitle: 到期条目\nsource: inbox/a.md\nsource_hash: abc\ndue: 2026-01-01\n---\n\n正文",
+  );
+
+  const started = await httpJson(daemon, "POST", "/packs/learning/flows/review/runs", { workspaceId: ws.id, inputs: {} });
+  assert.equal(started.status, 202);
+  const parked = await waitForRunStatus(daemon, started.json.runId, ["parked"]);
+  assert.match(parked.parkedReason ?? "", /review/, "产题后必然 Parked 等人");
+
+  // The questions live in the DB (ADR-0003), not just the file.
+  const pending = await httpJson(daemon, "GET", "/pending");
+  const reviewCard = (pending.json.pending ?? []).find((x: { kind?: string }) => x.kind === "review");
+  assert.ok(reviewCard, "the pending inbox carries a review card");
+  assert.match(reviewCard.question, /间隔复习/);
+
+  // Answer it → SM-2 writes the schedule; then finish → completed.
+  const answered = await httpJson(daemon, "POST", `/runs/${started.json.runId}/review-answer`, {
+    entry: "wiki/due-entry.md",
+    grade: "remembered",
+  });
+  assert.equal(answered.status, 200);
+  const entryText = readFileSync(join(ws.root, "wiki", "due-entry.md"), "utf8");
+  assert.match(entryText, /^due: /m);
+  assert.equal(entryText.match(/^due:/gm)?.length, 1, "exactly one due key (the #20 regex bug is dead)");
+
+  const finished = await httpJson(daemon, "POST", `/runs/${started.json.runId}/review-finish`, { skipRemaining: [] });
+  assert.equal(finished.status, 200);
+  const done = await waitForRunStatus(daemon, started.json.runId, ["completed"]);
+  assert.equal(done.status, "completed");
 });

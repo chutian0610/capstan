@@ -10,10 +10,13 @@ triggers:
     cron: 0 9 * * *
 stages:
   - name: generate
-    skill: 学习包·复习:扫描到期条目(frontmatter due ≤ 今天),为每条生成主动回忆题;输出题目列表 artifact(reviews/questions.json)
+    # skill 是单行:迷你 YAML 解析器不支持块标量(>)
+    skill: 学习包·复习:扫描到期条目(frontmatter due ≤ 今天),为每条生成一道主动回忆题;把题目列表写入 reviews/questions.json(JSON 数组,每项 {"entry": "wiki/<路径>", "question": "回忆问题"});产完题即停,人在控制台作答
     tools:
       - write
     gate:
       artifacts:
         expectedDirs:
           - reviews
+      # review 门:产题后必然 Parked 等人作答(设计内,不算放松条款的例外)。
+      review: {}

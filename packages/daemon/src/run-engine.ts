@@ -532,6 +532,20 @@ export class RunEngine {
         const reviewConfig = parseReviewGate(stage.gate);
         if (reviewConfig) {
           const reason = "awaiting review answers";
+          // 题目入 DB(ADR-0003: 运行数据不进 git — ticket #20): the
+          // generating stage's artifact reviews/questions.json carries them.
+          const questionsArtifact = candidates.find((c) => c.path.endsWith("questions.json"));
+          if (questionsArtifact) {
+            try {
+              const parsed = JSON.parse(questionsArtifact.content) as Array<{ entry?: string; question?: string }>;
+              const items = parsed
+                .filter((q) => typeof q?.entry === "string" && typeof q?.question === "string")
+                .map((q) => ({ entryPath: q.entry!, question: q.question! }));
+              if (items.length > 0) store.addReviewQuestions(runId, items);
+            } catch (error) {
+              console.error(`capstan: could not persist review questions: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
           store.setStageRunStatus(stageRun.id, "parked", { attempts, lastGateReason: reason });
           store.setParkedReason(runId, reason, "review");
           return "parked";

@@ -416,7 +416,22 @@ function renderPending() {
       <div class="empty"><strong>没有需要你裁决的卡点。</strong><br>引擎自己在推进，有事再来。</div>`;
   }
   const head = `<div class="heading">待审<span class="count">${p.length} 个卡点</span></div>`;
-  return head + p.map((g) => `
+  return head + p.map((g) => {
+    if (g.kind === "review") {
+      // 复习卡:主动回忆,三档自评,SM-2 当场更新(#20)
+      return `
+    <div class="gate" data-review-card="1" data-run="${g.runId}" data-entry="${esc(g.entryPath)}">
+      <h3>${esc(g.question)}</h3>
+      <div class="meta"><span>Run #${g.runId}</span><span>${esc(g.flowName)}</span><span>${esc(g.entryPath)}</span></div>
+      <div class="rec">先回忆，再对照条目自评——模糊是最诚实的中间答案。</div>
+      <div class="gate-actions">
+        <button class="act primary" data-grade="remembered">记得</button>
+        <button class="act" data-grade="fuzzy">模糊</button>
+        <button class="act danger" data-grade="forgot">忘了</button>
+      </div>
+    </div>`;
+    }
+    return `
     <div class="gate" data-gate="${g.gateId}" data-run="${g.runId}">
       <h3>${esc(g.question)}</h3>
       <div class="meta"><span>Run #${g.runId}</span><span>${esc(g.flowName)}</span><span>stage ${g.stageIndex}</span><span>${(g.createdAt ?? "").slice(5, 16).replace("T", " ")}</span></div>
@@ -426,7 +441,8 @@ function renderPending() {
         <button class="act primary" data-decide="approve">批准</button>
         <button class="act danger" data-decide="reject">驳回</button>
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
 }
 
 // ---- 视图:Run(列表 + 详情展开:stage 链、门、预算、操作) ----
@@ -637,7 +653,25 @@ $main.addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
   try {
-    if (btn.dataset.decide) {
+    if (btn.dataset.grade) {
+      const card = btn.closest("[data-review-card]");
+      const runId = card.dataset.run;
+      const entry = card.dataset.entry;
+      await api(`/runs/${runId}/review-answer`, {
+        method: "POST",
+        body: JSON.stringify({ entry, grade: btn.dataset.grade }),
+      });
+      // 乐观移除(与 ask 卡同策略);全部答完触发 review-finish 收口。
+      card.remove();
+      const remaining = document.querySelectorAll("[data-review-card]");
+      if (remaining.length === 0) {
+        const stillPending = await api("/pending");
+        if (!stillPending.pending.some((x: any) => x.kind === "review" && String(x.runId) === String(runId))) {
+          await api(`/runs/${runId}/review-finish`, { method: "POST", body: "{}" });
+        }
+      }
+      if (!document.querySelector("[data-gate],[data-review-card]")) render();
+    } else if (btn.dataset.decide) {
       const card = btn.closest("[data-gate]");
       const note = card.querySelector("[data-note]")?.value?.trim() || undefined;
       await api(`/runs/${card.dataset.run}/ask`, {

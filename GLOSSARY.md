@@ -57,7 +57,7 @@ ingest 成功后源文件的去处(包配置的目录);**watch** 只认新增事
 ### Gate 与状态
 
 **Gate(门)**:
-**Stage** 产出的裁决点,三型:`artifacts`(机器)/ `ask`(人在环)/ `command`(TS 逃生门);裁决由引擎做出,不靠模型自觉。
+**Stage** 产出的裁决点,四型:`artifacts`(机器)/ `ask`(人在环)/ `command`(TS 逃生门)/ `review`(人在环·复习——产题后必然 Parked,人按三档自评,SM-2 当场更新间隔);裁决由引擎做出,不靠模型自觉。
 _Avoid_: 校验、check、hook
 
 **Artifact(产物)**:
