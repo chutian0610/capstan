@@ -28,6 +28,13 @@ export interface SessionOptions {
   workspaceRoot?: string;
   /** Thinking effort for this session (off…max); the model clamps it. */
   thinkingLevel?: string;
+  /**
+   * Register the structured `ask` tool for this session (the stage has an
+   * ask gate). The model calls ask({question, recommended}) when it needs a
+   * human decision; the runner surfaces it as SessionResult.askQuestion.
+   * Without it the gate falls back to the YML template question.
+   */
+  askTool?: boolean;
 }
 
 export interface SessionResult {

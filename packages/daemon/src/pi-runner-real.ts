@@ -88,6 +88,7 @@ export class RealPiRunner implements PiRunner {
     provider?: string;
     model?: string;
     thinkingLevel?: string;
+    askTool?: boolean;
   }): Promise<SessionResult> {
     const { session, cleanup } = await this.createSession(options);
     this.active = session;
@@ -102,6 +103,7 @@ export class RealPiRunner implements PiRunner {
       // error/aborted as an assistant message with stopReason — we read it.
       let failure: string | null = null;
       let sawAssistant = false;
+      let askQuestion: SessionResult["askQuestion"];
       session.subscribe((event: unknown) => {
         const mapped = mapSessionEvent(event);
         if (mapped) events.push(mapped);
@@ -117,13 +119,25 @@ export class RealPiRunner implements PiRunner {
         collectWriteArgs(event, pendingWrites);
         const extracted = extractArtifact(event, options.workspaceRoot, pendingWrites);
         if (extracted) artifacts.push(extracted);
+        // Structured ask (ticket #17): the model calls ask({question,
+        // recommended}) when it needs a human decision. The model's own
+        // question replaces the YML template at the gate.
+        const ask = collectAskCall(event);
+        if (ask) askQuestion = ask;
       });
       await promptWithTimeout(session, options.systemPrompt ? `${options.systemPrompt}\n\n${options.userMessage}` : options.userMessage, this.options.sessionTimeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS);
       if (failure) throw new Error(`pi session failed: ${failure}`);
       if (!sawAssistant) throw new Error("pi session produced no assistant message");
       const finalText = session.getLastAssistantText?.() ?? extractFinalText(events);
       const usage = extractUsage(events);
-      return { events, finalText, inputTokens: usage.input, outputTokens: usage.output, artifacts };
+      return {
+        events,
+        finalText,
+        inputTokens: usage.input,
+        outputTokens: usage.output,
+        artifacts,
+        ...(askQuestion ? { askQuestion } : {}),
+      };
     } finally {
       this.active = undefined;
       await cleanup();
@@ -142,6 +156,7 @@ export class RealPiRunner implements PiRunner {
     provider?: string;
     model?: string;
     thinkingLevel?: string;
+    askTool?: boolean;
   }): Promise<ActiveSession> {
     // Scratch agentDir: pi requires one even with in-memory sessions; nothing
     // of ours persists there (state lives in capstan's SQLite).
@@ -263,19 +278,21 @@ export class RealPiRunner implements PiRunner {
     });
     await resourceLoader.reload();
 
-    // Custom tools (T11): `fetch` is physically registered only for stages
-    // that whitelist it — the boundary stays mechanical.
-    const customTools = options.allowedTools.includes("fetch")
-      ? [createFetchTool(options.workspaceRoot ?? agentDir)]
-      : [];
+    // Custom tools: `fetch` (T11) and `ask` (#17) are physically registered
+    // only for stages that declare them — the boundary stays mechanical.
+    const customTools: import("@earendil-works/pi-coding-agent").ToolDefinition[] = [];
+    if (options.allowedTools.includes("fetch")) customTools.push(createFetchTool(options.workspaceRoot ?? agentDir));
+    if (options.askTool) customTools.push(createAskTool());
 
     const { session } = await createAgentSession({
       cwd: options.workspaceRoot ?? agentDir,
       agentDir,
       model,
       modelRuntime,
-      // Physical tool boundary (user story 5): only whitelisted tools registered.
-      tools: options.allowedTools,
+      // Physical tool boundary (user story 5): only whitelisted tools
+      // registered. The ask tool joins the whitelist when the stage declares
+      // an ask gate — pi's `tools` list gates custom tools too.
+      tools: options.askTool ? [...options.allowedTools, "ask"] : options.allowedTools,
       customTools,
       sessionManager: SessionManager.inMemory(agentDir),
       settingsManager: SettingsManager.inMemory(),
@@ -329,6 +346,44 @@ async function promptWithTimeout(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * The structured ask tool (ticket #17): the model calls it when a human
+ * decision is needed. It performs nothing — calling it IS the question;
+ * the runner reads the arguments from the tool-call event and surfaces
+ * them as SessionResult.askQuestion (the gate's question, replacing the
+ * YML template). Registered only for stages that declare an ask gate.
+ */
+function createAskTool(): import("@earendil-works/pi-coding-agent").ToolDefinition {
+  const { Type } = typebox;
+  return {
+    name: "ask",
+    label: "Ask the human",
+    description:
+      "Ask the human reviewer a decision question. Call this ONCE when the work needs human judgment. Provide the question and your recommended answer.",
+    promptSnippet: "Ask the human reviewer a structured question with your recommendation",
+    parameters: Type.Object({
+      question: Type.String({ description: "The decision question, in the reader's language" }),
+      recommended: Type.String({ description: "Your recommendation, e.g. approve / reject / a concrete choice" }),
+    }),
+    async execute(_toolCallId: string, params: { question: string; recommended?: string }) {
+      return {
+        isError: false,
+        content: [{ type: "text" as const, text: "Question recorded — the run pauses for the human's answer." }],
+      };
+    },
+  } as unknown as import("@earendil-works/pi-coding-agent").ToolDefinition;
+}
+
+/** The ask tool's arguments from a tool_execution_start event, if any. */
+export function collectAskCall(event: unknown): { question: string; recommended: string | null } | null {
+  const e = event as { type?: string; toolName?: string; args?: { question?: string; recommended?: string } };
+  if (e.type !== "tool_execution_start" || e.toolName !== "ask") return null;
+  const question = e.args?.question;
+  if (typeof question !== "string" || question.length === 0) return null;
+  const recommended = e.args?.recommended;
+  return { question, recommended: typeof recommended === "string" && recommended.length > 0 ? recommended : null };
 }
 
 /**

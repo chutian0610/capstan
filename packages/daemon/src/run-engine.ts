@@ -434,6 +434,9 @@ export class RunEngine {
         ...(stage.provider ? { provider: stage.provider } : {}),
         ...(stage.model ? { model: stage.model } : {}),
         ...(stage.thinkingLevel ? { thinkingLevel: stage.thinkingLevel } : {}),
+        // The structured ask tool is only physically present when the stage
+        // declares an ask gate (tool boundary = declared boundary).
+        ...(parseAskGate(stage.gate) ? { askTool: true } : {}),
       };
       const result = await this.opts.runner.runSession(sessionOptions);
       this.approveNoteByRun.delete(runId);
