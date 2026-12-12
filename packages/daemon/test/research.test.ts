@@ -120,7 +120,8 @@ async function startResearchDaemon() {
       "    tools: []",
       "    gate:",
       "      command:",
-      "        name: learning/commit",
+      "        name: commit",
+      "        requireProvenance: true",
     ].join("\n"),
   );
   // Web source content is fetched material — the commit gate hashes the

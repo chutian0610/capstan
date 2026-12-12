@@ -14,6 +14,8 @@ triggers:
     extensions:
       - .md
       - .txt
+    # commit 成功后源文件归档到这里(包声明,引擎只照做)
+    archiveTo: processed
 stages:
   - name: distill
     skill: 学习包·提炼:逐文件读取输入文档(inbox/ 下的源文件),提炼为带出处 frontmatter(source/source_hash)的知识条目,写入 wiki/
@@ -39,4 +41,6 @@ stages:
     tools: []
     gate:
       command:
-        name: learning/commit
+        name: 落库
+        # 语义声明:外部知识必须带出处指纹(引擎与领域无关,语义属于包)
+        requireProvenance: true

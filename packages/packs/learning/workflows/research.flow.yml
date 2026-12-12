@@ -32,4 +32,5 @@ stages:
     tools: []
     gate:
       command:
-        name: learning/commit
+        name: 落库
+        requireProvenance: true

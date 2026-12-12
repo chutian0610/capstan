@@ -9,8 +9,22 @@ export interface ManualInputField {
   label: string;
 }
 
+export interface FlowWatch {
+  /** Directory watched for new files (relative to the workspace root). */
+  dir: string;
+  /** File extensions that trigger (default: .md/.txt when absent). */
+  extensions: string[];
+  /**
+   * Where a committed source file moves after its chain completes (relative
+   * to the workspace root). Absent = no archiving. Part of the flow snapshot
+   * (ADR-0004): archiving is the pack's business, declared as data.
+   */
+  archiveTo?: string;
+}
+
 export interface FlowTrigger {
   manual: { inputs: ManualInputField[] };
+  watch?: FlowWatch;
 }
 
 export interface FlowStage {
@@ -86,7 +100,25 @@ export function parseFlow(raw: string): FlowDefinition {
       stages.push(stage);
     }
   }
-  return { name, title, triggers: { manual: { inputs } }, stages };
+  const watchNode = triggersNode.value.nodes.watch;
+  let watch: FlowWatch | undefined;
+  if (watchNode && watchNode.kind === "mapping") {
+    const dirNode = watchNode.value.nodes.dir;
+    const archiveToNode = watchNode.value.nodes.archiveTo;
+    watch = {
+      dir: dirNode && dirNode.kind === "scalar" && dirNode.value ? dirNode.value : "inbox",
+      extensions: readStringList(watchNode.value.nodes.extensions),
+      ...(archiveToNode && archiveToNode.kind === "scalar" && archiveToNode.value
+        ? { archiveTo: archiveToNode.value }
+        : {}),
+    };
+  }
+  return {
+    name,
+    title,
+    triggers: { manual: { inputs }, ...(watch ? { watch } : {}) },
+    stages,
+  };
 }
 
 function parseInputType(value: string): ManualInputField["type"] {

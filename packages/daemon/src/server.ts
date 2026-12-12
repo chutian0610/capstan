@@ -107,19 +107,25 @@ export async function startDaemon(options: DaemonOptions): Promise<StartedDaemon
   const attachWatcher = (workspaceId: number, packName: string): void => {
     const ws = options.store.getWorkspace(workspaceId);
     if (!ws) return;
-    // Watch entry directory: pack.yml watchDir (default inbox).
+    // Watch semantics come from the PACK's flow declaration (dir/extensions),
+    // not from engine hardcoding; pack.yml watchDir is the legacy fallback.
+    const flow = loadEntryFlow(discover, packName);
     const manifest = discover().find((p) => p.manifest.name === packName)?.manifest;
-    const watchDirName = manifest && "watchDir" in manifest ? String((manifest as { watchDir?: string }).watchDir ?? "inbox") : "inbox";
+    const watchDirName =
+      flow?.triggers.watch?.dir ??
+      (manifest && "watchDir" in manifest ? String((manifest as { watchDir?: string }).watchDir ?? "inbox") : "inbox");
+    const extensions = flow?.triggers.watch?.extensions ?? [".md", ".txt"];
     const inbox = join(ws.root, watchDirName);
     if (!existsSync(inbox)) return;
     const trigger = new WatchTrigger({
       dir: inbox,
+      extensions,
       debounceMs: options.watchDebounceMs ?? 30_000,
       onBatch: (files) => {
         // Watch aggregation: one Run for the whole window (user story 21).
-        const flow = loadEntryFlow(discover, packName);
-        if (!flow) return;
-        engine.startRun({ workspaceId, flow, trigger: "watch", inputs: { files } });
+        const current = loadEntryFlow(discover, packName);
+        if (!current) return;
+        engine.startRun({ workspaceId, flow: current, trigger: "watch", inputs: { files } });
       },
     });
     trigger.start();

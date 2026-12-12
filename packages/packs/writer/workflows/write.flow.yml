@@ -28,4 +28,6 @@ stages:
     tools: []
     gate:
       command:
-        name: writer/publish
+        name: 发布
+        # 语义声明:自己的写作,出处即自身(不要求外部出处指纹)
+        requireProvenance: false

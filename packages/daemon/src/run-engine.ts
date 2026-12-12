@@ -231,6 +231,10 @@ export class RunEngine {
     store.setRunStatus(runId, "running");
     store.addRunFiles(runId, files);
     const root = this.opts.workspaceRoot(store.getRun(runId)!.workspaceId);
+    // Archiving is declared by the pack (flow watch trigger) and travels in
+    // the snapshot — the engine just follows the data (ADR-0004).
+    const watchDir = flow.triggers.watch?.dir ?? "inbox";
+    const archiveTo = flow.triggers.watch?.archiveTo;
     const terminal = new Set(["committed", "rejected", "failed"]);
     for (const file of files) {
       if (this.isCancelRequested(runId)) {
@@ -247,7 +251,7 @@ export class RunEngine {
         const chainOutcome = await this.executeFileChain(runId, flow, file, root);
         if (chainOutcome === "committed") {
           store.setRunFileStatus(runId, file, "committed");
-          this.archiveSource(root, file);
+          if (archiveTo) this.archiveSource(root, file, watchDir, archiveTo);
         } else {
           store.setRunFileStatus(runId, file, chainOutcome, `post-approve ${chainOutcome}`);
         }
@@ -272,7 +276,7 @@ export class RunEngine {
         store.setRunFileStatus(runId, file, "awaiting-ask");
       } else {
         store.setRunFileStatus(runId, file, "committed");
-        this.archiveSource(root, file);
+        if (archiveTo) this.archiveSource(root, file, watchDir, archiveTo);
       }
     }
     // Park once if any files are waiting at ask gates.
@@ -308,13 +312,19 @@ export class RunEngine {
     return "committed";
   }
 
-  /** Ingest lifecycle: committed sources move to processed/ (user story 27). Best-effort — the entry is already committed. */
-  private archiveSource(root: string, file: string): void {
-    const rel = file.includes("/") ? file : `inbox/${file}`;
+  /**
+   * Ingest lifecycle (user story 27): after a file's chain commits, its
+   * source moves from the watched directory to the archive directory the
+   * PACK declared (flow watch `archiveTo`). Both directories are declared
+   * data — the engine never hardcodes "inbox" or "processed". Best-effort:
+   * the entry is already committed.
+   */
+  private archiveSource(root: string, file: string, watchDir: string, archiveTo: string): void {
+    const rel = file.includes("/") ? file : `${watchDir}/${file}`;
     const source = join(root, rel);
-    const target = join(root, "processed", rel.replace(/^.*\//, ""));
+    const target = join(root, archiveTo, rel.replace(/^.*\//, ""));
     try {
-      mkdirSync(join(root, "processed"), { recursive: true });
+      mkdirSync(join(root, archiveTo), { recursive: true });
       renameSync(source, target);
     } catch (error) {
       // The entry is already committed — archiving is housekeeping, not a
@@ -463,27 +473,26 @@ export class RunEngine {
         ? artifactsGate(candidates, parseArtifactsGate(stage.gate))
         : ({ decision: "pass" } as GateVerdict);
       if (verdict.decision === "pass") {
-        // Command gate (T6): the TS escape hatch. learning/commit checks
-        // provenance and lands entries in fs + index + git. Rejection is
-        // physical: rejected candidates never reach the workspace store.
+        // Command gate (T6): the TS escape hatch — the pack-declared command
+        // checks provenance and lands entries in fs + index + git. Rejection
+        // is physical: rejected candidates never reach the workspace store.
         const commitConfig = parseCommitGate(stage.gate);
         if (commitConfig) {
-          // Command namespace dispatch (v2 generality): any pack-qualified
-          // commit/publish command shares the fingerprint-commit semantics.
-          // Unknown commands park with a clear reason instead of misbehaving.
-          const name = commitConfig.command ?? "";
-          if (!/^(learning|writer)\/(commit|publish)$/.test(name)) {
-            store.setStageRunStatus(stageRun.id, "parked", {
-              attempts,
-              lastGateReason: `unknown command gate: ${name}`,
-            });
-            store.setParkedReason(runId, `unknown command gate: ${name}`, "command");
+          // The command gate's semantics are DECLARED BY THE PACK (GLOSSARY:
+          // the engine is domain-agnostic — a new pack needs zero engine
+          // changes). An undeclared semantics parks: strictness comes from
+          // the engine interpreting complete data, so incomplete data stops
+          // for a human instead of guessing.
+          if (commitConfig.requireProvenance === undefined) {
+            const reason = `command gate "${commitConfig.command ?? stage.name}" lacks a requireProvenance declaration — the pack must state whether entries demand provenance`;
+            store.setStageRunStatus(stageRun.id, "parked", { attempts, lastGateReason: reason });
+            store.setParkedReason(runId, reason, "command");
             return "parked";
           }
-          // commit (archive external knowledge) demands provenance; publish
-          // (land your own writing) does not — provenance is intrinsic.
-          const requireProvenance = name.endsWith("/commit");
-          const commitOutcome = this.runCommitGate(runId, workspaceRoot, candidates, { requireProvenance, fileScope });
+          const commitOutcome = this.runCommitGate(runId, workspaceRoot, candidates, {
+            requireProvenance: commitConfig.requireProvenance,
+            fileScope,
+          });
           if (commitOutcome !== "pass") {
             // External-edit conflicts park immediately: retrying can't help —
             // the user must decide (user story 37-38).
@@ -548,7 +557,7 @@ export class RunEngine {
   }
 
   /**
-   * learning/commit command gate body: for each produced artifact, verify
+   * Command gate body (semantics declared by the pack): for each produced artifact, verify
    * provenance against the entry's own frontmatter, write the file (never
    * overwriting external edits), index it, and git commit the workspace.
    * Returns "pass" or { reason, conflict } — conflict = external edit, parks
@@ -757,8 +766,18 @@ function parseAskGate(gate: unknown): { question?: string } | null {
   return { question: g.ask.question };
 }
 
-function parseCommitGate(gate: unknown): { command?: string } | null {
-  const g = gate as { command?: { name?: string } } | undefined;
+function parseCommitGate(gate: unknown): { command?: string; requireProvenance?: boolean } | null {
+  const g = gate as { command?: { name?: string; requireProvenance?: boolean | string } } | undefined;
   if (!g || !g.command) return null;
-  return { command: g.command.name };
+  // The mini YAML parser keeps scalars as strings — "true" never becomes a
+  // boolean on its way through. Normalize here so the declaration reads the
+  // same however the parser typed it.
+  const raw = g.command.requireProvenance;
+  const requireProvenance =
+    typeof raw === "boolean" ? raw : raw === "true" ? true : raw === "false" ? false : undefined;
+  return {
+    command: g.command.name,
+    // undefined = the pack did not declare the semantics (caller parks).
+    ...(requireProvenance === undefined ? {} : { requireProvenance }),
+  };
 }

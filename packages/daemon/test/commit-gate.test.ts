@@ -51,7 +51,8 @@ const commitFlowYml = [
   "    tools: []",
   "    gate:",
   "      command:",
-  "        name: learning/commit",
+  "        name: commit",
+  "        requireProvenance: true",
 ].join("\n");
 
 async function startCommitDaemon(runner: FakePiRunner, seedSource = true) {
@@ -106,7 +107,7 @@ async function waitForRunStatus(daemon: StartedDaemon, runId: number, statuses: 
   for (;;) {
     const res = await httpJson(daemon, "GET", `/runs/${runId}`);
     if (statuses.includes(res.json.status)) return res.json;
-    if (Date.now() > deadline) throw new Error(`run ${runId} did not reach ${statuses}; last=${res.json.status}`);
+    if (Date.now() > deadline) throw new Error(`run ${runId} did not reach ${statuses}; last=${res.json.status}; reason=${res.json.parkedReason}`);
     await new Promise((r) => setTimeout(r, 25));
   }
 }
